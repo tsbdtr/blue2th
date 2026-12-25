@@ -57,6 +57,7 @@ pub mod targets;
 pub mod tls;
 pub mod tone;
 pub mod watchdog;
+pub mod web_ui;
 
 use audio::{AudioEngine, AudioError};
 use auth::AuthStore;
@@ -1102,6 +1103,10 @@ pub struct Cli {
     /// paired (requires --pair)
     #[arg(long, requires = "pair")]
     pub exit_if_unpaired: bool,
+    // Stub (#161, red phase): not on the command line yet. `None` without the
+    // option, `Some(None)` for `--web-ui` alone, `Some(Some(dir))` with a value.
+    #[arg(skip)]
+    pub web_ui: Option<Option<std::path::PathBuf>>,
 }
 
 /// Refuse a whitespace-only `--bind`: it passes clap's non-empty check, then

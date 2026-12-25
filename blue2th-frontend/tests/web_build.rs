@@ -918,6 +918,385 @@ fn test_ci_web_job_declares_no_permissions_of_its_own() {
     );
 }
 
+// ── #161: the bundle the release ships ───────────────────────────────────────
+
+/// Where `dx` 0.7.10 writes a release web build, and the bundle in it.
+const WEB_BUILD_DIR: &str = "target/dx/blue2th-frontend/release/web";
+const WEB_PUBLIC_DIR: &str = "target/dx/blue2th-frontend/release/web/public";
+
+/// The steps of a job, as `job` reads it: each one's lines, from its `- `.
+fn steps(job: &[String]) -> Vec<Vec<String>> {
+    let mut steps: Vec<Vec<String>> = Vec::new();
+    for line in job {
+        if line.starts_with("      - ") {
+            steps.push(Vec::new());
+        }
+        if let Some(step) = steps.last_mut() {
+            step.push(line.to_owned());
+        }
+    }
+    steps
+}
+
+/// Whether a line runs `dx build`. The option is part of the match: a step is
+/// also *named* `dx build (web)`.
+fn is_build(line: &str) -> bool {
+    line.contains("dx build --")
+}
+
+/// The words of a shell line, quotes dropped and `|&` spelled out.
+fn words(line: &str) -> Vec<String> {
+    line.replace(['"', '\''], "")
+        .replace("|&", "2>&1 |")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `words` holds `wanted` as consecutive entries.
+fn holds(words: &[String], wanted: &[&str]) -> bool {
+    words.windows(wanted.len()).any(|w| w == wanted)
+}
+
+/// The first `key: value` of a step's own lines, quotes dropped.
+fn step_value(step: &[String], key: &str) -> Option<String> {
+    step.iter()
+        .filter_map(|line| line.trim_start().split_once(": "))
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value.trim().trim_matches(['"', '\'']).to_owned())
+}
+
+/// Every way `job` fails to build the optimised bundle and check it, in words;
+/// empty when it does both.
+fn bundle_build_faults(job: &[String]) -> Vec<String> {
+    let mut faults = Vec::new();
+    let steps = steps(job);
+
+    let builds: Vec<&String> = job.iter().filter(|l| is_build(l)).collect();
+    if builds.len() != 1 {
+        faults.push(format!("expected one `dx build`, found {}", builds.len()));
+        return faults;
+    }
+    let build = words(builds[0]);
+    for wanted in [
+        &["--platform", "web"][..],
+        &["--package", "blue2th-frontend"][..],
+        &["--release"][..],
+        &["--debug-symbols", "false"][..],
+        &["2>&1", "|", "tee"][..],
+    ] {
+        if !holds(&build, wanted) {
+            faults.push(format!("the build lacks `{}`", wanted.join(" ")));
+        }
+    }
+
+    // Without it the pipe's status is `tee`'s, and a failed `dx` passes.
+    let pipefail = steps
+        .iter()
+        .find(|step| step.iter().any(|l| is_build(l)))
+        .is_some_and(|step| {
+            let build = position(step, is_build);
+            let pipefail = position(step, |l| {
+                l.trim_start()
+                    .trim_start_matches("run: ")
+                    .starts_with("set -")
+                    && l.contains("pipefail")
+            });
+            matches!((pipefail, build), (Some(p), Some(b)) if p < b)
+        });
+    if !pipefail {
+        faults.push("no `set -o pipefail` before the build in its step".to_owned());
+    }
+
+    let log = build
+        .iter()
+        .position(|w| w == "tee")
+        .and_then(|at| build.get(at + 1));
+    let check = position(job, |l| l.contains("scripts/check-web-bundle.sh"));
+    match (check, position(job, is_build)) {
+        (Some(check), Some(build)) if build < check => {
+            let line = words(&job[check]);
+            let at = line
+                .iter()
+                .position(|w| w.ends_with("scripts/check-web-bundle.sh"));
+            let args = at.map(|at| line[at + 1..].to_vec()).unwrap_or_default();
+            if args.first().map(String::as_str) != Some(WEB_PUBLIC_DIR) {
+                faults.push(format!("the check reads {args:?}, not {WEB_PUBLIC_DIR}"));
+            }
+            if args.len() != 2 || args.get(1) != log {
+                faults.push(format!(
+                    "the check reads {args:?}, the build logs to {log:?}"
+                ));
+            }
+        },
+        (Some(_), _) => faults.push("the check runs before the build".to_owned()),
+        (None, _) => faults.push("scripts/check-web-bundle.sh is never run".to_owned()),
+    }
+    if job
+        .iter()
+        .any(|l| l.contains("continue-on-error") || l.contains("|| true"))
+    {
+        faults.push("a failure is ignored".to_owned());
+    }
+    faults
+}
+
+// Pins `bundle_build_faults` on its own claim, one defect at a time. Near-miss:
+// a pipe through `tee` with no `pipefail`, where every word a reader looks for
+// is there and a failed `dx` passes.
+#[test]
+fn test_bundle_build_faults_sees_each_defect() {
+    let good = format!(
+        "      - name: dx build (web)\n        run: |\n          set -o pipefail\n          \
+         dx build --platform web --package blue2th-frontend --release --debug-symbols false 2>&1 | tee dx.log\n      \
+         - name: Check\n        run: scripts/check-web-bundle.sh {WEB_PUBLIC_DIR} dx.log"
+    );
+    let faults =
+        |text: &str| bundle_build_faults(&text.lines().map(str::to_owned).collect::<Vec<String>>());
+    assert_eq!(faults(&good), Vec::<String>::new());
+    for (from, to) in [
+        ("          set -o pipefail\n", ""),
+        (" --release", ""),
+        (" --debug-symbols false", ""),
+        (" 2>&1", ""),
+        ("/public dx.log", "/public other.log"),
+        ("/public dx.log", " dx.log"),
+        ("scripts/check-web-bundle.sh", "echo"),
+        ("/public dx.log", "/public dx.log || true"),
+    ] {
+        let broken = good.replacen(from, to, 1);
+        assert_ne!(broken, good, "the defect {from:?} must apply");
+        assert!(!faults(&broken).is_empty(), "missed: {from:?} -> {to:?}");
+    }
+}
+
+// Criterion: `Dioxus.toml` sets `[web] pre_compress = true`, without which `dx`
+// writes no `.br` (observed with 0.7.10).
+#[test]
+fn test_dioxus_toml_precompresses_the_web_bundle() {
+    let config = parse("Dioxus.toml");
+    let pre_compress = config
+        .get("web")
+        .and_then(|web| web.get("pre_compress"))
+        .and_then(|v| v.as_bool());
+    assert_eq!(pre_compress, Some(true), "[web] pre_compress");
+}
+
+// Criterion: CI's `web` job builds with `--release --debug-symbols false` and
+// runs the bundle check on that build and its log.
+#[test]
+fn test_ci_web_job_builds_the_release_bundle_and_checks_it() {
+    let job = web_job();
+    assert!(!job.is_empty(), "ci.yml must have a `web` job");
+    assert_eq!(bundle_build_faults(&job), Vec::<String>::new());
+}
+
+/// The `web` job of `.github/workflows/release.yml`.
+fn release_web_job() -> Vec<String> {
+    let job = job("../.github/workflows/release.yml", "web");
+    assert!(!job.is_empty(), "release.yml must have a `web` job");
+    job
+}
+
+// Criterion: the release builds and checks the bundle as CI does, on the same
+// pinned toolchain. The build starts from an empty output directory: `dx`
+// leaves the older hashed files behind, and they would ship.
+#[test]
+fn test_release_web_job_builds_the_bundle_from_scratch_and_checks_it() {
+    let job = release_web_job();
+    assert_eq!(bundle_build_faults(&job), Vec::<String>::new());
+    assert!(
+        position(&job, |l| l.trim() == "toolchain: 1.98.1").is_some(),
+        "the bundle ships from the toolchain its pull requests were checked with"
+    );
+    assert!(
+        position(&job, |l| l.trim_start().starts_with("targets:")
+            && l.contains("wasm32-unknown-unknown"))
+        .is_some(),
+        "the job installs the wasm32-unknown-unknown target"
+    );
+
+    let removal = position(&job, |l| {
+        let words = words(l);
+        holds(&words, &["rm", "-rf", WEB_BUILD_DIR])
+    });
+    let build = position(&job, is_build);
+    assert!(
+        matches!((removal, build), (Some(r), Some(b)) if r < b),
+        "`rm -rf {WEB_BUILD_DIR}` must come before the build: {removal:?}, {build:?}"
+    );
+}
+
+// Criterion: the release `web` job has a `permissions` block of its own, and it
+// grants `contents: read` alone: release.yml has no top-level block to inherit.
+// Near-miss: `contents: write`, which keeps
+// `scripts/check-workflow-permissions.sh` green.
+#[test]
+fn test_release_web_job_only_reads_the_repository() {
+    let job = release_web_job();
+    let block = position(&job, |l| l.trim_end() == "    permissions:");
+    let granted: Vec<&str> = block
+        .map(|at| {
+            job[at + 1..]
+                .iter()
+                .take_while(|l| l.starts_with("      "))
+                .map(|l| l.trim())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(granted, vec!["contents: read"]);
+}
+
+/// The step of `steps` that uses the action `name`, whatever its version.
+fn using<'a>(steps: &'a [Vec<String>], name: &str) -> Vec<&'a Vec<String>> {
+    steps
+        .iter()
+        .filter(|step| step.iter().any(|l| l.contains(&format!("uses: {name}@"))))
+        .collect()
+}
+
+// Criterion: the release packages the checked bundle — the `web` job uploads
+// the public directory once the check has passed, and `server` waits for that
+// job and downloads that artifact.
+#[test]
+fn test_release_server_job_packages_the_checked_bundle() {
+    let web = release_web_job();
+    let check = position(&web, |l| l.contains("scripts/check-web-bundle.sh"));
+    let upload = position(&web, |l| l.contains("actions/upload-artifact@"));
+    assert!(
+        matches!((check, upload), (Some(c), Some(u)) if c < u),
+        "the bundle is uploaded after its check: {check:?}, {upload:?}"
+    );
+    let web_steps = steps(&web);
+    let uploads = using(&web_steps, "actions/upload-artifact");
+    assert_eq!(uploads.len(), 1, "one artifact: {uploads:?}");
+    let path = step_value(uploads[0], "path");
+    assert_eq!(
+        path.as_deref().map(|p| p.trim_end_matches('/')),
+        Some(WEB_PUBLIC_DIR)
+    );
+
+    let server = job("../.github/workflows/release.yml", "server");
+    let needs = position(&server, |l| {
+        l.starts_with("    needs:")
+            && l.split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == "web")
+    });
+    assert!(needs.is_some(), "the server job needs the web job");
+    let server_steps = steps(&server);
+    let downloads = using(&server_steps, "actions/download-artifact");
+    assert_eq!(downloads.len(), 1, "one artifact: {downloads:?}");
+    let name = step_value(uploads[0], "name");
+    assert!(name.is_some(), "the artifact is named");
+    assert_eq!(
+        step_value(downloads[0], "name"),
+        name,
+        "the server job downloads what the web job uploaded"
+    );
+}
+
+/// The body of a step's `run: |` block, one line per command.
+fn run_block(step: &[String]) -> String {
+    step.iter()
+        .skip_while(|l| l.trim() != "run: |")
+        .skip(1)
+        .take_while(|l| l.trim().is_empty() || l.starts_with("          "))
+        .map(|l| l.trim_start())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Runs the packaging step's own script under `dir`, a stand-in for the
+/// checkout after the build and the download, and lists the tarball it makes.
+fn package(dir: &Path, script: &str, downloaded: &str) -> std::io::Result<Vec<String>> {
+    let write = |relative: &str| {
+        let path = dir.join(relative);
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, relative))
+    };
+    for file in [
+        "target/release/blue2th-server",
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
+    ] {
+        write(file)?;
+    }
+    for file in ["index.html", "assets/a.wasm", "assets/a.wasm.br"] {
+        write(&format!("{downloaded}/{file}"))?;
+    }
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp)?;
+    let run = std::process::Command::new("bash")
+        .args(["-e", "-c", script])
+        .current_dir(dir)
+        .env("TMPDIR", &tmp)
+        .env("VERSION", "9.9.9")
+        .env("DIST", "dist/9.9.9")
+        .output()?;
+    if !run.status.success() {
+        let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+        return Err(std::io::Error::other(stderr));
+    }
+    let list = std::process::Command::new("tar")
+        .arg("-tzf")
+        .arg(dir.join("dist/9.9.9/blue2th-server-9.9.9-x86_64-linux-gnu.tar.gz"))
+        .output()?;
+    let mut files: Vec<String> = String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .filter(|l| !l.ends_with('/'))
+        .map(str::to_owned)
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+// Criterion: the tarball holds `web/index.html` and `web/assets/…` beside the
+// binary and both licences — read from an archive the workflow's own packaging
+// step makes, run on stand-in files. Near-misses: `cp -r <bundle> web/` into an
+// existing `web/`, which nests the bundle one level down, and a bundle copied
+// beside the versioned directory, outside what a user extracts.
+#[test]
+fn test_release_tarball_holds_the_web_bundle_beside_the_binary() {
+    let server = job("../.github/workflows/release.yml", "server");
+    let steps = steps(&server);
+    let packaging = steps
+        .iter()
+        .find(|step| step.iter().any(|l| l.contains("tar -czf")));
+    assert!(packaging.is_some(), "the server job makes a tarball");
+    let script = packaging.map(|s| run_block(s)).unwrap_or_default();
+    assert!(
+        !script.contains("${{"),
+        "the script reads its values from the environment, so that it runs here"
+    );
+
+    let downloads = using(&steps, "actions/download-artifact");
+    let downloaded = downloads.first().and_then(|s| step_value(s, "path"));
+    assert!(downloaded.is_some(), "the bundle is downloaded to a path");
+    let downloaded = downloaded.unwrap_or_default();
+    assert!(
+        !downloaded.contains("${{") && !downloaded.starts_with('/'),
+        "a plain path in the checkout, got {downloaded:?}"
+    );
+
+    let dir = std::env::temp_dir().join(format!("blue2th-package-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files = package(&dir, &script, &downloaded);
+    let _ = std::fs::remove_dir_all(&dir);
+    let expected: Vec<String> = [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "blue2th-server",
+        "web/assets/a.wasm",
+        "web/assets/a.wasm.br",
+        "web/index.html",
+    ]
+    .iter()
+    .map(|f| format!("blue2th-server-9.9.9-x86_64-linux-gnu/{f}"))
+    .collect();
+    assert_eq!(files.map_err(|e| e.to_string()), Ok(expected));
+}
+
 // ── #175: the native packages CI installs ────────────────────────────────────
 
 /// Every package the `apt-get install` lines of `job` name, options dropped,
