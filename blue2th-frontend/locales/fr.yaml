@@ -14,6 +14,7 @@ server:
 protocol:
   backend_too_old: "Ce backend est trop ancien pour l'application. Mettez à jour le backend sur le PC."
   backend_too_new: "Ce backend est plus récent que l'application. Mettez à jour l'application sur le téléphone."
+  reload_page: "La page ne correspond plus à la version du backend. Rechargez la page."
 
 device:
   disconnect: "Déconnecter"

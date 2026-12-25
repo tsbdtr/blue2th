@@ -14,6 +14,7 @@ server:
 protocol:
   backend_too_old: "This backend is too old for the app. Update the backend on the server."
   backend_too_new: "This backend is newer than the app. Update the app on the phone."
+  reload_page: "This page no longer matches the backend's version. Reload the page."
 
 device:
   disconnect: "Disconnect"

@@ -1,9 +1,10 @@
 name: Release
 
-# A `vX.Y.Z` tag produces a server binary and a signed APK, attached to a
-# GitHub Release (docs/RELEASING.md). The tag is the only trigger
-# that publishes; workflow_dispatch runs the same build jobs as a rehearsal,
-# without a tag to compare against and without touching the Releases page.
+# A `vX.Y.Z` tag produces a server tarball (the binary and the browser
+# frontend it serves) and a signed APK, attached to a GitHub Release
+# (docs/RELEASING.md). The tag is the only trigger that publishes;
+# workflow_dispatch runs the same build jobs as a rehearsal, without a tag to
+# compare against and without touching the Releases page.
 
 on:
   push:
@@ -52,9 +53,58 @@ jobs:
           echo "version_code=$VERSION_CODE" >>"$GITHUB_OUTPUT"
           echo "tag=$TAG version=$VERSION versionCode=$VERSION_CODE"
 
+  # The browser frontend `blue2th-server --web-ui` serves (#161). A job of its
+  # own: it needs dx and the wasm target and none of the server's native
+  # packages. Its artifact is an intermediate one, which `server` packs and the
+  # Release does not carry.
+  web:
+    name: Browser frontend (wasm)
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # The same pinned toolchain as ci.yml's `web` job, which built and checked
+      # this bundle on the pull request.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The same dx as the `apk` job below, which says why it is pinned.
+      - uses: cargo-bins/cargo-binstall@v1.31.0
+
+      - name: Install dioxus-cli 0.7.10
+        run: cargo binstall -y dioxus-cli@0.7.10
+
+      # The commands of ci.yml's `web` job; the reason for each is there. The
+      # removal matters most here: an older hashed file left in the directory
+      # would ship.
+      - name: dx build (web, release)
+        run: |
+          set -o pipefail
+          rm -rf target/dx/blue2th-frontend/release/web
+          dx build --platform web --package blue2th-frontend --release --debug-symbols false 2>&1 \
+            | tee "$RUNNER_TEMP/dx-web.log"
+
+      - name: Check the bundle
+        run: scripts/check-web-bundle.sh target/dx/blue2th-frontend/release/web/public "$RUNNER_TEMP/dx-web.log"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blue2th-web-${{ needs.version.outputs.version }}
+          path: target/dx/blue2th-frontend/release/web/public
+          if-no-files-found: error
+
   server:
     name: Server binary (x86_64-linux-gnu)
-    needs: version
+    # `web` for the bundle the tarball packs: no tarball without a checked one.
+    needs: [version, web]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -94,16 +144,27 @@ jobs:
       - name: Build
         run: cargo build --release -p blue2th-server
 
+      # Under dist/, which .gitignore covers, and outside dist/<version>/,
+      # which holds what the Release carries.
+      - uses: actions/download-artifact@v8
+        with:
+          name: blue2th-web-${{ needs.version.outputs.version }}
+          path: dist/web
+
       # Both licence texts travel with the binary: the project is dual-licensed
-      # and the user picks, which needs both files at hand. The tarball is
-      # staged outside the checkout so the only thing it leaves behind is the
-      # archive under dist/<version>/.
+      # and the user picks, which needs both files at hand. So does `web/`, the
+      # directory a bare `--web-ui` looks for beside the executable. `cp -r`
+      # names a destination that does not exist yet: into an existing one, it
+      # would nest the bundle one level down. The tarball is staged outside the
+      # checkout so the only thing it leaves behind is the archive under
+      # dist/<version>/.
       - name: Package
         run: |
           name="blue2th-server-${VERSION}-x86_64-linux-gnu"
           staging="$(mktemp -d)"
           mkdir -p "$DIST" "$staging/$name"
           cp target/release/blue2th-server LICENSE-MIT LICENSE-APACHE "$staging/$name/"
+          cp -r dist/web "$staging/$name/web"
           tar -czf "$DIST/${name}.tar.gz" -C "$staging" "$name"
           rm -rf "$staging"
           sha256sum "$DIST/${name}.tar.gz"
@@ -165,7 +226,8 @@ jobs:
       # copies of dx's own templates: raising this version silently changes
       # what they should look like, and the failure lands on the phone, not in
       # the build. Raise it only after walking the re-diff checklist in
-      # CLAUDE.md. Every `dx` step in this file uses this install.
+      # CLAUDE.md. Every `dx` step in this job uses this install; the `web`
+      # job pins the same version.
       - uses: cargo-bins/cargo-binstall@v1.31.0
 
       - name: Install dioxus-cli 0.7.10
