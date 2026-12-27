@@ -66,9 +66,9 @@ By hand, in this order:
    the two files, and the browser frontend the tarball packs, are uploaded as
    workflow artifacts; the publish job is skipped.
    This is the only way to exercise the workflow file itself, and it costs
-   nothing if it fails. (`workflow_dispatch` only reaches a workflow that
-   exists on the default branch, so a change to `release.yml` is rehearsed
-   after its pull request lands, not from its branch.)
+   nothing if it fails. A change to `release.yml` can be rehearsed from its own
+   branch, before its pull request lands: `--ref <branch>` runs that branch's
+   version of the file.
 3. Deliver `develop` to `main` through a pull request, and merge it — with a
    merge commit, the only method the repository allows. The merge is the human
    step; the CI checks run on this pull request like on any other:
