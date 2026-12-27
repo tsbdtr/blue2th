@@ -9,6 +9,9 @@ dist/
 # build.rs creates an empty one so a plain `cargo test` works on a fresh clone.
 /blue2th-frontend/assets/tailwind.css
 
+# The end-to-end tests' packages live in their image; an editor may want them here
+/e2e/node_modules/
+
 # Claude Code — personal settings ignored, workflow config versioned
 .claude/settings.json
 .claude/settings.local.json
