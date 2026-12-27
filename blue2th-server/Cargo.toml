@@ -13,7 +13,8 @@ axum = "0.8"
 tokio = { workspace = true, features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tower-http = { version = "0.7", features = ["cors"] }
+# `fs` (#161): `ServeDir` and `ServeFile`, which serve the browser frontend.
+tower-http = { version = "0.7", features = ["cors", "fs"] }
 # #197: `pake`, the SPAKE2 exchange the native app pairs through.
 blue2th-proto = { path = "../blue2th-proto", features = ["pake"] }
 # BlueZ over D-Bus (requires libdbus dev headers at build time and bluetoothd at

@@ -85,7 +85,8 @@ LAN address, and `0.0.0.0:4000` when there is none.
 Every route sits under the `/api` prefix (`blue2th_proto::API_PREFIX`, #166)
 except `GET /health`, which stays at the root: it carries the version
 handshake, so it must answer whatever contract the caller speaks. An unknown
-path under `/api` answers 404, without a token.
+path under `/api` answers 404, without a token, whether or not the browser
+frontend is served (below).
 
 | Area | Routes |
 |---|---|
@@ -112,6 +113,53 @@ side therefore answers three things and runs nothing else:
 - `426 Upgrade Required` under `/api` and for every other method, answered
   without reading the token: the plain router holds no API handler, so a
   command sent in clear is never run, whatever it carries.
+
+### The browser frontend
+
+With `--web-ui`, the backend also serves the browser build of
+`blue2th-frontend` at `/` (#161, `web_ui.rs`), on the same listener and
+certificate. The page and the API then share an origin, so there is no CORS
+layer to open. The files are read from disk — `web/` beside the executable, as
+the release tarball ships it, or the directory given — rather than embedded in
+the binary, so building the server needs neither `dx` nor the wasm target. A
+directory that cannot be served is a warning, not a refused start: the phone
+does not need the page.
+
+The page is mounted beside `ROUTES`, as the router's outer fallback, and is not
+in that table: it is a set of files, with no method and no guard to declare. It
+is **public**: a browser has no token before the page has loaded, and the page
+holds no secret. Every API route keeps its guard.
+
+What answers a path no route matches, in order:
+
+- `/api` and anything below it: 404, never the page, so that a client calling a
+  route this version lacks reads an error rather than HTML. The nested API
+  router does this on its own except for `/api/` and a doubled leading slash,
+  which the page's handler refuses itself — by path segment, since `/apiary` is
+  not the API;
+- any method but `GET` and `HEAD`: 405;
+- a file of the directory: that file, or its precompressed `.br` when the
+  browser accepts one, with the type of the original;
+- under `/assets/`: 404. A script an older page asks for is gone, and HTML in
+  its place would only hide that;
+- a last segment without a dot: `index.html`. It is a route of the page itself,
+  such as `/settings`, which only the page's router knows, and a reload there
+  must find its way back;
+- anything else: 404.
+
+A file found under `/assets/` is cached for a year, as `immutable`: `dx` puts a
+hash of the content in its name, so a changed file has another name. Everything
+else, every 404 included, is `no-cache`: `index.html` names the current assets
+under a fixed name, so it is revalidated on each load, and a reload is enough to
+follow a backend moved to another version, in either direction. A remembered
+404 could hide a file the next version brings.
+
+Every answer of the page carries `Content-Security-Policy: frame-ancestors
+'none'`: no other site may show the page in a frame, where a click meant for
+that site would land on the speakers' controls. The API's answers carry neither
+header.
+
+The plain-HTTP side serves none of this: it redirects to `https://`, as above.
 
 ### TLS: a self-signed certificate on a persistent key
 
@@ -279,7 +327,9 @@ nothing of the kind and is not logged.
 `blue2th-proto` carries a protocol version, compiled into both sides and
 compared on every contact, since the phone and the PC are updated by hand at
 different times and a gap between them is the normal state. The app names the
-side to update; the comparison never trusts what a payload says about itself.
+side to update; the comparison never trusts what a payload says about itself. In
+the browser the message says to reload the page instead: the page comes from
+the backend it talks to, so only a tab left open across an update can differ.
 
 ## The audio path
 

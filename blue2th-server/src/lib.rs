@@ -57,6 +57,7 @@ pub mod targets;
 pub mod tls;
 pub mod tone;
 pub mod watchdog;
+pub mod web_ui;
 
 use audio::{AudioEngine, AudioError};
 use auth::AuthStore;
@@ -520,6 +521,17 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode, Box<dyn std::error:
     );
     spawn_event_repair(state.clone(), graph_events);
     spawn_confirmation_timer(state.clone());
+
+    // #161: the browser frontend, only when asked for.
+    let router = match &cli.web_ui {
+        None => router,
+        Some(requested) => web_ui::mount_if_servable(
+            router,
+            requested.as_deref(),
+            std::env::current_exe(),
+            &advertised_url_from(&addr, detected, scheme),
+        ),
+    };
 
     // #197: `--exit-if-unpaired` stops the server through the same path as a
     // signal, so the sources are stopped before the process exits.
@@ -1102,6 +1114,18 @@ pub struct Cli {
     /// paired (requires --pair)
     #[arg(long, requires = "pair")]
     pub exit_if_unpaired: bool,
+    /// Serve the browser frontend at /, from DIR or, when omitted, from the web
+    /// directory beside the executable
+    // `Some(None)` is the bare option.
+    #[arg(
+        long,
+        value_name = "DIR",
+        value_parser = clap::builder::TypedValueParser::try_map(
+            clap::builder::PathBufValueParser::new(),
+            non_blank_dir,
+        ),
+    )]
+    pub web_ui: Option<Option<std::path::PathBuf>>,
 }
 
 /// Refuse a whitespace-only `--bind`: it passes clap's non-empty check, then
@@ -1109,6 +1133,16 @@ pub struct Cli {
 fn non_blank_bind(value: String) -> Result<String, &'static str> {
     if value.trim().is_empty() {
         Err("expects an address, as <host:port>")
+    } else {
+        Ok(value)
+    }
+}
+
+/// Refuse a whitespace-only `--web-ui`: it passes clap's non-empty check, and
+/// is a variable left empty far more often than a directory's name.
+fn non_blank_dir(value: std::path::PathBuf) -> Result<std::path::PathBuf, &'static str> {
+    if value.to_string_lossy().trim().is_empty() {
+        Err("expects a directory")
     } else {
         Ok(value)
     }
@@ -1385,8 +1419,8 @@ fn app_with_auth_and_targets(
     // so a route can only exist here by being listed — and by declaring whether
     // it is public.
     let mut router = Router::new();
-    // The nested router answers its own unknown paths: a fallback on the outer
-    // router (a web page, #161) must never answer under the API prefix.
+    // The nested router answers its own unknown paths: the page `web_ui::mount`
+    // puts as the outer fallback (#161) must never answer under the API prefix.
     let mut api = Router::new().fallback(unknown_route);
     for spec in ROUTES {
         let handler = route_handler(spec);
@@ -1406,7 +1440,8 @@ fn app_with_auth_and_targets(
     let router = router.nest(blue2th_proto::API_PREFIX, api);
     // No CORS layer at all. The permissive one this replaces answered the
     // preflight for any web page the user happened to open, which made a LAN
-    // service reachable from the internet by proxy. The app is not a browser.
+    // service reachable from the internet by proxy. The native app is not a
+    // browser, and the browser frontend shares the API's origin (#161).
     // Cheap: every field is an `Arc`, and the shutdown path needs the same
     // handles the routes hold.
     (router.with_state(state.clone()), state)

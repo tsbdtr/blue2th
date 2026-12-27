@@ -42,6 +42,13 @@ manifest = """
     <uses-permission android:name="android.permission.INTERNET" />
 """
 
+# ── Browser build ────────────────────────────────────────────────────────────
+# `pre_compress` has a release build write a `.br` beside every file under
+# `assets/`, which the backend serves to a browser that accepts it (#161). It is
+# off by default in dx 0.7.10, and scripts/check-web-bundle.sh fails without it.
+[web]
+pre_compress = true
+
 [web.app]
 
 # HTML title tag content

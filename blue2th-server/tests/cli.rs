@@ -186,6 +186,31 @@ fn test_binary_pair_out_of_range_exits_two_with_clap_s_message() {
     );
 }
 
+// Criterion (#161): the built binary run with `--web-ui=` exits 2 before the
+// deadline, names `--web-ui`, and writes no store. An unknown option exits 2
+// under its own name as well, so clap's wording for that is ruled out.
+#[test]
+fn test_binary_refuses_an_empty_web_ui_directory() {
+    let run = run_binary("web-ui-empty", &["--web-ui="]).unwrap();
+    assert!(
+        !run.timed_out,
+        "--web-ui= must be refused before the {DEADLINE:?} deadline, not serve the working directory; stdout: {}",
+        run.stdout
+    );
+    assert_eq!(run.code, Some(2), "stderr: {}", run.stderr);
+    assert!(
+        run.stderr.contains("--web-ui"),
+        "stderr must name --web-ui, got {:?}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("unexpected argument"),
+        "--web-ui= is refused for its value, not as an unknown option: {:?}",
+        run.stderr
+    );
+    assert!(run.state_files.is_empty(), "{:?}", run.state_files);
+}
+
 // Criterion (#194): the binary started on a pre-created `state/blue2th` at
 // `755` exits 1 before the deadline, logs the refusal at `ERROR` on stdout
 // (tracing's `fmt()` writes there) with `chmod 700 '<path>'`, and leaves no

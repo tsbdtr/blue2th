@@ -33,14 +33,22 @@ pairing mode and tap it in the app; the backend pairs and connects it.
 ## Getting the binary
 
 Each [release](https://github.com/tsbdtr/blue2th/releases) ships
-`blue2th-server-<version>-x86_64-linux-gnu.tar.gz`: the binary and the two licence
-texts. Built on Ubuntu 24.04, it runs on any distribution with glibc 2.39 or
-newer and the shared libraries above (`libdbus`, `libpipewire-0.3`).
+`blue2th-server-<version>-x86_64-linux-gnu.tar.gz`: the binary, the two licence
+texts, and `web/`, the page `--web-ui` serves to a browser. Built on Ubuntu
+24.04, the binary runs on any distribution with glibc 2.39 or newer and the
+shared libraries above (`libdbus`, `libpipewire-0.3`).
+
+Extract it into a directory you keep, and link the binary into `~/.local/bin`:
 
 ```bash
-tar xzf blue2th-server-<version>-x86_64-linux-gnu.tar.gz
-install -m 755 blue2th-server-<version>-x86_64-linux-gnu/blue2th-server ~/.local/bin/
+mkdir -p ~/.local/opt ~/.local/bin
+tar xzf blue2th-server-<version>-x86_64-linux-gnu.tar.gz -C ~/.local/opt
+ln -sf ~/.local/opt/blue2th-server-<version>-x86_64-linux-gnu/blue2th-server ~/.local/bin/
 ```
+
+A link rather than a copy: `--web-ui` looks for `web/` beside the real
+executable, wherever the link that started it is. A binary copied alone runs,
+but leaves `web/` behind.
 
 [`RELEASING.md`](RELEASING.md) says how to verify what you downloaded.
 
@@ -54,6 +62,19 @@ clang because the PipeWire bindings are generated at build time), then:
 cargo build --release -p blue2th-server
 # → target/release/blue2th-server
 ```
+
+The page is a separate build, needed for `--web-ui` only. It takes the wasm
+target (`rustup target add wasm32-unknown-unknown`) and
+[`dx`](https://dioxuslabs.com/learn/0.7/getting_started) 0.7.10:
+
+```bash
+rm -rf target/dx/blue2th-frontend/release/web
+dx build --platform web --package blue2th-frontend --release --debug-symbols false
+target/release/blue2th-server --web-ui target/dx/blue2th-frontend/release/web/public
+```
+
+`dx` can report success on a bundle it failed to optimise;
+[`RELEASING.md`](RELEASING.md) says how the releases check theirs.
 
 ## First run
 
@@ -76,6 +97,7 @@ so. `--pair` arms a new one whenever you want to pair another phone.
 | `--pair [n]` | Arm `n` pairing codes, 1 to 10 (one when `n` is left out). They are active one at a time: only the active code is accepted, and its banner block, numbered `k/n`, is printed when it activates — the first at start, each next one when the previous is used or expires. Each code works once and for five minutes from its activation; three wrong attempts in total, across all of them, cancel every code. `--pair 2` pairs a phone and a browser from one start. Any other count refuses to start. |
 | `--exit-if-unpaired` | With `--pair` only (refused alone): when the codes run out — the last one used, expired or cancelled — and no client paired, log `no client paired: exiting (--exit-if-unpaired)` and exit with status 1. One client paired keeps the backend running. |
 | `--bind <host:port>` | Bind address. Overrides the automatic LAN choice — useful when the PC has several interfaces (the backend takes the first routable one) or to listen on `0.0.0.0:4000`. A missing or empty value refuses to start. |
+| `--web-ui [dir]` | Serve the page a browser drives the backend with, at `/`, on the same address, port and certificate as the API, and log its address: `web interface: https://<lan address>:4000/`. The files come from `dir` — a relative one is resolved against the working directory — or, when it is left out, from the `web` directory beside the executable. An empty value refuses to start. A directory that cannot be served does not: the backend warns `web interface not served: <path>: <reason>` and runs without the page; fix the directory, then restart. Without the option, no page is served. Opening it: [`PAIRING.md`](PAIRING.md). |
 
 `blue2th-server --help` lists these options and `--version` prints the version. An unknown option, or one given twice, refuses to start.
 
@@ -167,16 +189,21 @@ systemctl --user enable --now blue2th-server
 journalctl --user -u blue2th-server -f
 ```
 
+For the browser, add `--web-ui` to `ExecStart`.
+
 Pair before enabling the unit, or run `blue2th-server --pair` from a terminal
 once while the unit is stopped: the banner goes to the journal otherwise, where
 `journalctl` shows it just as well.
 
 ## Updating
 
-Replace the binary and restart. The state directory is kept, so the phone stays
-paired and the offsets survive. The app and the backend check each other's
-protocol version on every contact: an *incompatible* status on the phone means
-one side is behind — the message says which.
+Extract the new release next to the old one, point the link at it (the same
+commands as above), and restart; the old directory can then go. The state
+directory is kept, so the phone stays paired and the offsets survive. The app
+and the backend check each other's protocol version on every contact: an
+*incompatible* status on the phone means one side is behind — the message says
+which. In a browser, the message says to reload the page, which comes from the
+backend and so matches it again.
 
 ### From a version that made `blue2th_combined` the default sink
 

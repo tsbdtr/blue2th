@@ -91,10 +91,18 @@ over `https://`, and rewrites its address so.
 
 ## Opening the backend in a browser
 
-`http://<the PC's LAN address>:4000` redirects to the `https://` address. The
-browser then warns that the certificate is not trusted: the backend issued it
-itself, and no authority vouches for it. Before accepting, compare its
-fingerprint with the line the backend logs at every start:
+A browser can drive the backend too, with nothing to install. Start the backend
+with `--web-ui`, and with `--pair` for a code: `blue2th-server --web-ui --pair`.
+It logs the address to open:
+
+```
+web interface: https://192.168.1.10:4000/
+```
+
+`http://<the PC's LAN address>:4000` redirects to it. The browser then warns
+that the certificate is not trusted: the backend issued it itself, and no
+authority vouches for it. Before accepting, compare its fingerprint with the
+line the backend logs at every start:
 
 ```
 TLS certificate SHA-256 fingerprint: AB:CD:…:EF
@@ -106,10 +114,13 @@ TLS certificate SHA-256 fingerprint: AB:CD:…:EF
   entry; the **SHA-256 Fingerprint** under **Fingerprints** carries the same
   hex digits, possibly in lower case and without the colons.
 
-When they match, accept the risk. The exception holds for this certificate
-only (for how long depends on the browser): the browser warns again once the
-backend issues a new one, which it logs at start, for instance when the PC gets
-a new LAN address.
+When they match, accept the risk: the page appears, on its settings as long as
+this browser is not paired. Type the code from the banner there, then **Pair**.
+The page itself needs no pairing, only what it does with the backend.
+
+The exception holds for this certificate only (for how long depends on the
+browser): the browser warns again once the backend issues a new one, which it
+logs at start, for instance when the PC gets a new LAN address.
 
 ## What the status colours mean
 
@@ -119,7 +130,7 @@ a new LAN address.
 | violet | This backend's identity changed. Tap to pair it again. | Something answers at the address, but with another key than the one the phone paired with: the backend's `tls-key.pem` was deleted or replaced, or another machine now answers there. The phone sends nothing to it, its token least of all. | If the key change is expected, tap the banner and pair again: the new pairing trusts the new key. If not, find out what answers at that address first. |
 | amber | Not paired — pair this backend first | The backend answers, but the phone holds no token or the backend no longer accepts it (for instance after `auth.json` was deleted on the PC). | Arm a code with `--pair` and pair again. |
 | red | Backend unreachable | No answer at all from the address. | The backend is down, the address is wrong, or the network path is blocked — see below. |
-| orange | This backend is too old / too new | Both sides answer, but their protocol versions do not match. | Update the side the message names. |
+| orange | This backend is too old / too new | Both sides answer, but their protocol versions do not match. | Update the side the message names. In a browser, the message says to reload the page: do that. |
 
 *Not paired* and *unreachable* look alike and are fixed differently, which is
 why the app tells them apart: the first is an authentication problem on a
@@ -141,6 +152,7 @@ redesign's mockups give this state a screen of its own (#200).
 | *Not paired* after updating the app, on a backend that worked | The entry was paired before the app spoke HTTPS: it holds a token but no key, and an `http://` address. A release app never sends its token over plain HTTP, nor over a connection no remembered key verified. | Pair again, by code or QR: the app pairs over `https://`, rewrites the address and remembers the key. |
 | *Identity changed* (violet) right after a backend restart | `tls-key.pem` was missing — the file was deleted — and the backend generated a new key, with a new token, which the log says. | Tap the banner and pair again with the code the banner shows, or run with `--pair` for a new one. |
 | The backend refuses to start over `tls-key.pem` | The key file is there but unreadable or damaged. The backend leaves it as it is rather than replace a key that might be restored. | Restore the file if you have a copy. Otherwise delete it: the next start generates a new key and a new token, and every client pairs again. |
+| The browser gets an empty 404 page at the backend's address | The backend was started without `--web-ui`, or could not serve the page's directory. | The backend's log at start: `web interface not served: <path>: <reason>` names what is wrong with the directory; neither that line nor `web interface: …` means the option is missing. |
 | The browser warns about the certificate again | The backend issued a new certificate at start (it logs why), for instance after a change of LAN address. | Compare the fingerprint again, as above, then accept. |
 | *Code refused: wrong, expired or already used* | Mistyped, expired (five minutes from its activation), already used — by another client, when several were paired from one start — cancelled by three wrong attempts across all armed codes, or not active yet: with `--pair <n>`, only the code the banner shows is accepted. A machine relaying the connection reads the same. | Type the code the banner shows; otherwise restart the backend with `--pair` (or `--pair <n>` for several clients) for new ones. |
 | *Too many pairing attempts* | More than five pairing starts in ten seconds from the phone's address. | Wait a few seconds, then try again. |

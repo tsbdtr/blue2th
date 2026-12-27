@@ -80,16 +80,33 @@ pub(crate) fn backend_error_text(e: &backend::BackendError) -> String {
     }
 }
 
-/// The localised message naming which of the two machines to update. One mapping
-/// for the standing banner, the status dot's tooltip and both pairing paths, so
-/// their wording cannot drift apart. Pure.
+/// The localised message naming which of the two machines to update, or saying
+/// to reload the page in the browser. One mapping for the standing banner, the
+/// status dot's tooltip and both pairing paths, so their wording cannot drift
+/// apart.
 pub(crate) fn protocol_message(mismatch: blue2th_proto::ProtocolMismatch) -> String {
+    protocol_message_for(mismatch, cfg!(target_arch = "wasm32"), &rust_i18n::locale())
+}
+
+/// [`protocol_message`] for an app running in a browser or not, in `locale`.
+/// Pure.
+///
+/// The browser has one message for both mismatches (#161): its page comes from
+/// the backend it talks to, so a reload fixes either.
+fn protocol_message_for(
+    mismatch: blue2th_proto::ProtocolMismatch,
+    in_browser: bool,
+    locale: &str,
+) -> String {
+    if in_browser {
+        return rust_i18n::t!("protocol.reload_page", locale = locale).to_string();
+    }
     match mismatch {
         blue2th_proto::ProtocolMismatch::BackendTooOld => {
-            rust_i18n::t!("protocol.backend_too_old").to_string()
+            rust_i18n::t!("protocol.backend_too_old", locale = locale).to_string()
         },
         blue2th_proto::ProtocolMismatch::BackendTooNew => {
-            rust_i18n::t!("protocol.backend_too_new").to_string()
+            rust_i18n::t!("protocol.backend_too_new", locale = locale).to_string()
         },
     }
 }

@@ -98,8 +98,10 @@ jobs:
       - name: test
         run: cargo test --workspace
 
-  # The browser build (#159). `cargo test` never compiles for wasm; the wasm
-  # lint runs in the quality job, and this job proves the bundle still builds.
+  # The browser build (#159), as the release ships it (#161): optimised, and
+  # checked by the script release.yml runs. `cargo test` never compiles for
+  # wasm, the wasm lint runs in the quality job, and a debug build would not
+  # exercise `wasm-opt`, whose failure this job is the first to see.
   web:
     name: "Frontend: browser build"
     runs-on: ubuntu-latest
@@ -125,8 +127,21 @@ jobs:
       # No feature flags: the crate has no default feature to drop, and dx
       # enables `web` itself for --platform web (observed with dx 0.7.10). The
       # Android-only dioxus entry, which carries `mobile`, is inactive on wasm.
-      - name: dx build (web)
-        run: dx build --platform web --package blue2th-frontend
+      #
+      # The output directory goes first: the cache can restore an older build,
+      # and dx leaves its hashed files next to the new ones.
+      # `--debug-symbols false`: with them, `wasm-opt` fails on the DWARF rustc
+      # emits. dx 0.7.10 then logs the failure and exits 0, so its log is kept
+      # for the check below; `pipefail`, or a failed dx would pass as `tee`.
+      - name: dx build (web, release)
+        run: |
+          set -o pipefail
+          rm -rf target/dx/blue2th-frontend/release/web
+          dx build --platform web --package blue2th-frontend --release --debug-symbols false 2>&1 \
+            | tee "$RUNNER_TEMP/dx-web.log"
+
+      - name: Check the bundle
+        run: scripts/check-web-bundle.sh target/dx/blue2th-frontend/release/web/public "$RUNNER_TEMP/dx-web.log"
 
   scripts:
     name: "Release scripts: shell tests"

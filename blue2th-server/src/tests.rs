@@ -482,6 +482,7 @@ fn test_cli_skip_state_permissions_check_sets_the_flag() {
             bind: None,
             skip_state_permissions_check: true,
             exit_if_unpaired: false,
+            web_ui: None,
         })
     );
     assert_eq!(
@@ -512,6 +513,7 @@ fn test_cli_bare_pair_requests_one_code() {
             bind: None,
             skip_state_permissions_check: false,
             exit_if_unpaired: false,
+            web_ui: None,
         })
     );
 }
@@ -529,6 +531,7 @@ fn test_cli_pair_accepts_both_ends_of_the_range() {
                 bind: None,
                 skip_state_permissions_check: false,
                 exit_if_unpaired: false,
+                web_ui: None,
             }),
             "--pair {value}"
         );
@@ -545,6 +548,7 @@ fn test_cli_pair_reads_the_equals_form() {
             bind: None,
             skip_state_permissions_check: false,
             exit_if_unpaired: false,
+            web_ui: None,
         })
     );
 }
@@ -645,6 +649,7 @@ fn test_cli_pair_followed_by_a_flag_requests_one_code() {
             bind: Some("192.168.1.20:4000".to_string()),
             skip_state_permissions_check: false,
             exit_if_unpaired: false,
+            web_ui: None,
         })
     );
 }
@@ -658,6 +663,7 @@ fn test_cli_reads_bind_and_pair_in_either_order() {
         bind: Some("192.168.1.20:4000".to_string()),
         skip_state_permissions_check: false,
         exit_if_unpaired: false,
+        web_ui: None,
     });
     assert_eq!(
         parsed(&["--bind", "192.168.1.20:4000", "--pair", "3"]),
@@ -680,6 +686,7 @@ fn test_cli_bind_reads_the_equals_form() {
             bind: Some("0.0.0.0:4000".to_string()),
             skip_state_permissions_check: false,
             exit_if_unpaired: false,
+            web_ui: None,
         })
     );
 }
@@ -777,6 +784,105 @@ fn test_cli_refuses_an_option_given_twice() {
     }
 }
 
+// Criterion (#161): without `--web-ui` the option is absent; `--web-ui` alone
+// is the default directory; `--web-ui dist` and `--web-ui=dist` are that
+// directory, kept as typed — spaces and a trailing slash included, neither
+// trimmed nor resolved.
+#[test]
+fn test_cli_web_ui_reads_every_form() {
+    use std::path::PathBuf;
+    let web_ui = |list: &[&str]| parsed(list).map(|cli| cli.web_ui);
+    assert_eq!(web_ui(&["--pair"]), Ok(None), "without the option");
+    assert_eq!(web_ui(&["--web-ui"]), Ok(Some(None)), "the bare form");
+    for (list, dir) in [
+        (&["--web-ui", "dist"][..], "dist"),
+        (&["--web-ui=dist"][..], "dist"),
+        (&["--web-ui", " my dist/ "][..], " my dist/ "),
+        (&["--web-ui=../public"][..], "../public"),
+    ] {
+        assert_eq!(web_ui(list), Ok(Some(Some(PathBuf::from(dir)))), "{list:?}");
+    }
+}
+
+// Criterion (#161, nominal scenario: `--web-ui --pair`), guard: a bare
+// `--web-ui` never takes the next flag as its directory, and the option sets
+// nothing but its own field. Near-miss: a value parser allowing hyphens, which
+// would serve a directory called `--pair` and arm no code.
+#[test]
+fn test_cli_web_ui_followed_by_a_flag_is_the_default_directory() {
+    let expected = Ok(Cli {
+        pair: Some(1),
+        bind: None,
+        skip_state_permissions_check: false,
+        exit_if_unpaired: false,
+        web_ui: Some(None),
+    });
+    assert_eq!(parsed(&["--web-ui", "--pair"]), expected);
+    assert_eq!(parsed(&["--pair", "--web-ui"]), expected);
+}
+
+// Criterion (#161, guard "an empty value is refused"): `--web-ui=`,
+// `--web-ui ""` and a blank value are refused with exit code 2 and a message
+// naming `--web-ui`. Near-misses: `--web-ui=`, which a plain path parser
+// accepts and which would then be the working directory; `" "`, which clap's
+// own non-empty check accepts. The kind is checked too: an unknown `--web-ui`
+// is also refused with code 2 under its own name.
+#[test]
+fn test_cli_web_ui_refuses_an_empty_or_blank_directory() {
+    for list in [
+        &["--web-ui="][..],
+        &["--web-ui", ""][..],
+        &["--web-ui", " "][..],
+        &["--web-ui", "\t"][..],
+        &["--web-ui=  "][..],
+    ] {
+        let error = refusal(list);
+        assert!(
+            matches!(
+                error.as_ref().map(|e| e.kind()),
+                Some(
+                    clap::error::ErrorKind::ValueValidation | clap::error::ErrorKind::InvalidValue
+                )
+            ),
+            "{list:?} must be refused for its value, got {error:?}"
+        );
+        assert_eq!(error.as_ref().map(|e| e.exit_code()), Some(2), "{list:?}");
+        let message = error.map(|e| e.to_string()).unwrap_or_default();
+        assert!(message.contains("--web-ui"), "{list:?}: got {message:?}");
+    }
+}
+
+// Criterion (#161): `--web-ui` given twice is refused, like the other options,
+// in every mix of the bare and valued forms.
+#[test]
+fn test_cli_refuses_web_ui_given_twice() {
+    for list in [
+        &["--web-ui", "--web-ui"][..],
+        &["--web-ui", "a", "--web-ui", "b"][..],
+        &["--web-ui=a", "--web-ui"][..],
+    ] {
+        let error = refusal(list);
+        assert_eq!(
+            error.as_ref().map(|e| e.kind()),
+            Some(clap::error::ErrorKind::ArgumentConflict),
+            "{list:?}"
+        );
+        assert_eq!(error.map(|e| e.exit_code()), Some(2), "{list:?}");
+    }
+}
+
+// Criterion (#161): `--help` lists `--web-ui`, its directory shown as optional.
+#[test]
+fn test_cli_help_lists_web_ui_with_an_optional_directory() {
+    let help = refusal(&["--help"])
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        help.contains("--web-ui [<DIR>]"),
+        "the help must list `--web-ui [<DIR>]`, got {help:?}"
+    );
+}
+
 // Criterion: `--help` yields `DisplayHelp` with exit code 0, and its text
 // names `--pair` and `--bind` — as `--pair [<N>]` and `--bind <HOST:PORT>`,
 // next to `--version` (nominal scenario 3, observed with clap 4.6.7).
@@ -824,6 +930,7 @@ fn test_codes_to_arm_follows_the_pair_count() {
         bind: None,
         skip_state_permissions_check: false,
         exit_if_unpaired: false,
+        web_ui: None,
     };
     assert_eq!(codes_to_arm(&three, false), Some(3));
     assert_eq!(codes_to_arm(&three, true), Some(3));

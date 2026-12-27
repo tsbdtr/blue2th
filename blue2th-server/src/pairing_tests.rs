@@ -155,6 +155,7 @@ fn test_cli_reads_exit_if_unpaired_with_pair() {
             bind: None,
             skip_state_permissions_check: false,
             exit_if_unpaired: true,
+            web_ui: None,
         })
     );
     assert_eq!(
@@ -164,6 +165,7 @@ fn test_cli_reads_exit_if_unpaired_with_pair() {
             bind: None,
             skip_state_permissions_check: false,
             exit_if_unpaired: true,
+            web_ui: None,
         })
     );
 }
