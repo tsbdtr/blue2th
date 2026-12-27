@@ -142,6 +142,30 @@ pub fn startup(requested: Option<&Path>, exe: io::Result<PathBuf>) -> Startup {
     }
 }
 
+/// Mount the page `--web-ui` asks for and log its address under `url`, or log
+/// why it cannot be served and hand `router` back as it came. `requested` and
+/// `exe` are those of [`startup`].
+///
+/// A directory that cannot be served costs the page, never the backend: the
+/// phone does not need it.
+pub fn mount_if_servable(
+    router: Router,
+    requested: Option<&Path>,
+    exe: io::Result<PathBuf>,
+    url: &str,
+) -> Router {
+    match startup(requested, exe) {
+        Startup::Serve(dir) => {
+            tracing::info!("{}", served_line(url));
+            mount(router, &dir)
+        },
+        Startup::Refused(warning) => {
+            tracing::warn!("{warning}");
+            router
+        },
+    }
+}
+
 /// Serve the page in `dir` for every path `router` does not answer itself.
 pub fn mount(router: Router, dir: &Path) -> Router {
     let index = Router::new()
@@ -191,8 +215,9 @@ async fn only_client_routes(request: Request, next: Next) -> Response {
 /// the two headers.
 async fn page_rules(request: Request, next: Next) -> Response {
     let segment = first_segment(request.uri().path());
-    // The nested API router answers its own unknown paths, except the bare
-    // prefix. By segment: `/apiary` is a path of the page.
+    // The nested API router answers its own unknown paths, but not `/api/` nor
+    // `//api/…`, which axum does not take for the prefix. By segment: `/apiary`
+    // is a path of the page.
     if segment == blue2th_proto::API_PREFIX.trim_start_matches('/') {
         return StatusCode::NOT_FOUND.into_response();
     }

@@ -522,21 +522,15 @@ pub async fn run(cli: Cli) -> Result<std::process::ExitCode, Box<dyn std::error:
     spawn_event_repair(state.clone(), graph_events);
     spawn_confirmation_timer(state.clone());
 
-    // #161: a directory that cannot be served costs the page, never the
-    // backend: the phone does not need it.
+    // #161: the browser frontend, only when asked for.
     let router = match &cli.web_ui {
         None => router,
-        Some(requested) => match web_ui::startup(requested.as_deref(), std::env::current_exe()) {
-            web_ui::Startup::Serve(dir) => {
-                let url = advertised_url_from(&addr, detected, scheme);
-                tracing::info!("{}", web_ui::served_line(&url));
-                web_ui::mount(router, &dir)
-            },
-            web_ui::Startup::Refused(warning) => {
-                tracing::warn!("{warning}");
-                router
-            },
-        },
+        Some(requested) => web_ui::mount_if_servable(
+            router,
+            requested.as_deref(),
+            std::env::current_exe(),
+            &advertised_url_from(&addr, detected, scheme),
+        ),
     };
 
     // #197: `--exit-if-unpaired` stops the server through the same path as a

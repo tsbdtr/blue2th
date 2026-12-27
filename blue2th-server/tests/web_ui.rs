@@ -470,6 +470,55 @@ async fn test_a_file_that_disappears_is_not_found() {
     assert_eq!(get(&router, "/health").await.status, StatusCode::OK);
 }
 
+// Criterion: a refused directory leaves the router exactly as without the flag,
+// whether it is the default one or an explicit one. The served twins, over the
+// same executable path, keep a function that never mounts from passing.
+#[tokio::test]
+async fn test_a_refused_directory_mounts_nothing() {
+    let bundle = Bundle::new("refused");
+    let exe = || Ok(bundle.0.join("blue2th-server"));
+    let mounted = |requested: Option<&Path>| {
+        web_ui::mount_if_servable(
+            without_page(),
+            requested,
+            exe(),
+            "https://192.168.1.10:4000",
+        )
+    };
+    let dir = bundle.dir();
+    assert_page_is_mounted(&mounted(None)).await;
+    assert_page_is_mounted(&mounted(Some(&dir))).await;
+
+    bundle.remove("index.html");
+    for requested in [None, Some(dir.as_path())] {
+        let router = mounted(requested);
+        // The asset is still on disk: only an unmounted page answers 404.
+        for uri in ["/", "/settings", &format!("/assets/{JS}")] {
+            let what = format!("{requested:?} {uri}");
+            let answer = get(&router, uri).await;
+            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{what}");
+            assert_no_page_headers(&answer, &what);
+        }
+        assert_eq!(get(&router, "/health").await.status, StatusCode::OK);
+    }
+}
+
+// Guard ("the page never answers under the API"): a doubled leading slash, what
+// a base URL ending in `/` produces, changes neither prefix. Near-miss: the
+// first segment read as whatever follows the first `/`, empty here, so that
+// both paths are client-side routes.
+#[tokio::test]
+async fn test_a_doubled_slash_does_not_hide_a_prefix() {
+    let bundle = Bundle::new("doubled-slash");
+    let router = bundle.router();
+    assert_page_is_mounted(&router).await;
+    for uri in ["//api/devices", "//assets/missing"] {
+        let answer = get(&router, uri).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{uri}");
+        assert!(!answer.is_index(), "{uri} must not answer index.html");
+    }
+}
+
 // ---- Compression and types ----
 
 // Criterion: with `br` accepted and a `.br` present, the answer is the bytes of
@@ -590,6 +639,27 @@ async fn test_only_files_under_assets_are_cached_for_a_year() {
         assert_eq!(answer.status, StatusCode::OK, "{uri}");
         assert_eq!(answer.body, content, "{uri}");
         assert_page_headers(&answer, cache, &uri);
+    }
+}
+
+// Criterion: a file under `/assets/` is still kept for a year when the browser
+// revalidates it, and `index.html` still is not: a 304 replaces the headers the
+// browser stored. Near-miss: the year on a success status only, which a 304 is
+// not.
+#[tokio::test]
+async fn test_a_not_modified_answer_repeats_the_cache_rule() {
+    let bundle = Bundle::new("not-modified");
+    let router = bundle.router();
+    for (uri, cache) in [
+        (format!("/assets/{JS}"), IMMUTABLE),
+        ("/".to_string(), NO_CACHE),
+    ] {
+        let first = get(&router, &uri).await;
+        let etag = first.header(header::ETAG).unwrap_or_default();
+        assert!(!etag.is_empty(), "{uri} must carry a validator");
+        let again = send(&router, "GET", &uri, &[("if-none-match", etag)]).await;
+        assert_eq!(again.status, StatusCode::NOT_MODIFIED, "{uri}");
+        assert_page_headers(&again, cache, &uri);
     }
 }
 

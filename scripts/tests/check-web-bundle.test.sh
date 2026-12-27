@@ -57,11 +57,15 @@ test_web_bundle_accepts_a_good_bundle() {
 }
 
 # Criterion, guard ("the two checks are independent"): `wasm-opt failed` in the
-# log is refused although every file is clean. The line is built from the two
-# fragments #161 kept of it (dx 0.7.10); only `wasm-opt failed` is matched.
+# log is refused although every file is clean. The lines are those of a release
+# build without `--debug-symbols false` (dx 0.7.10, rustc 1.98.1, 2026-12-27),
+# which exited 0; only `wasm-opt failed` is matched.
 test_web_bundle_refuses_a_failed_wasm_opt() {
     make_bundle
-    echo "ERROR wasm-opt failed: compile unit size was incorrect (this may be an unsupported version of DWARF)" >>"$log"
+    printf '%s\n' \
+        " 38.06s ERROR wasm-opt failed with status code signal: 6 (SIGABRT) (core dumped)" \
+        "stderr: " \
+        "stdout: compile unit size was incorrect (this may be an unsupported version of DWARF)" >>"$log"
     assert_fails "$script" "$public" "$log"
     assert_contains "$stderr" "wasm-opt failed" "refusal"
 }
@@ -196,4 +200,21 @@ test_web_bundle_unreadable_inputs_could_not_run() {
     chmod 600 "$log"
     chmod 000 "$public/assets/$WASM"
     assert_could_not_run "$script" "$public" "$log"
+}
+
+# Criterion (the same): a subdirectory that cannot be listed is exit 2. What it
+# holds is unknown, and `find` still lists the rest. Near-miss: find's status
+# dropped by the process substitution, which leaves a good bundle.
+test_web_bundle_unlistable_directory_could_not_run() {
+    make_bundle
+    if [[ "$EUID" -eq 0 ]]; then
+        echo "skipped: root lists every directory"
+        return 0
+    fi
+    mkdir "$public/assets/locked"
+    chmod 000 "$public/assets/locked"
+    run "$script" "$public" "$log"
+    # Restored before the assertion, or the runner could not clean $tmp up.
+    chmod 700 "$public/assets/locked"
+    assert_eq 2 "$status" "exit status (stderr: $stderr)"
 }

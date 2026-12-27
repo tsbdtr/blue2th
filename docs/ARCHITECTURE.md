@@ -134,8 +134,9 @@ What answers a path no route matches, in order:
 
 - `/api` and anything below it: 404, never the page, so that a client calling a
   route this version lacks reads an error rather than HTML. The nested API
-  router does this on its own for all but the bare prefix, which the page's
-  handler refuses itself — by path segment, since `/apiary` is not the API;
+  router does this on its own except for `/api/` and a doubled leading slash,
+  which the page's handler refuses itself — by path segment, since `/apiary` is
+  not the API;
 - any method but `GET` and `HEAD`: 405;
 - a file of the directory: that file, or its precompressed `.br` when the
   browser accepts one, with the type of the original;
