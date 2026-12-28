@@ -214,6 +214,7 @@ impl ResolvesServerCert for Always {
 
 /// The server configuration of one planned connection.
 fn server_config(conn: &Conn) -> Option<rustls::ServerConfig> {
+    #[expect(deprecated, reason = "the provider the backend serves with")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let versions: &[&'static rustls::SupportedProtocolVersion] = match conn.versions {
         Versions::Tls13 => &[&rustls::version::TLS13],

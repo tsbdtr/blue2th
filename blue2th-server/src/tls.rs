@@ -473,6 +473,10 @@ pub fn server_config(
     cert: &IssuedCert,
     key: &KeyPair,
 ) -> Result<rustls::ServerConfig, rustls::Error> {
+    #[expect(
+        deprecated,
+        reason = "`ring` has no post-quantum key exchange; the alternative, `aws_lc_rs`, is ruled out in Cargo.toml"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     // The configuration owns its chain; the caller keeps its certificate.
     let chain = vec![CertificateDer::from(cert.der.clone())];

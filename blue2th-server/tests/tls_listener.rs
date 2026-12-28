@@ -170,6 +170,7 @@ impl ServerCertVerifier for Pinned {
 
 /// A TLS connection to `server` offering `alpn`, `None` when it fails.
 async fn tls_connect(server: &Server, alpn: &[&[u8]]) -> Option<TlsStream<TcpStream>> {
+    #[expect(deprecated, reason = "the provider the app connects with")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

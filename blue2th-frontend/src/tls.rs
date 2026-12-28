@@ -184,6 +184,10 @@ impl ServerCertVerifier for PinVerifier {
 /// shared between two backends. A plain `http://` URL never reaches the
 /// verifier, so its client records no key.
 pub fn client_for(_url: &str, pin: Option<Pin>) -> Result<TlsClient, ClientSetupError> {
+    #[expect(
+        deprecated,
+        reason = "`ring` has no post-quantum key exchange; the alternative, `aws_lc_rs`, is ruled out in Cargo.toml"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let presented = Arc::new(Mutex::new(None));
     let verifier = Arc::new(PinVerifier {
