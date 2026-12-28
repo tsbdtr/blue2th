@@ -13,6 +13,14 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Every job here only reads the checkout. Without this block the token this
+# repository hands each job is write-capable by default, and a compromised
+# action or a stray `gh` call in a step could push, comment or release with it.
+# scripts/check-workflow-permissions.sh holds every workflow to a block like
+# this one, from the `scripts` job below.
+permissions:
+  contents: read
+
 jobs:
   quality:
     name: fmt, clippy, test
@@ -21,38 +29,54 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # A bare runner does not compile this workspace. Two families of native
-      # libraries are needed, and the failure lands at link time with a message
-      # that says very little:
+      # A bare runner does not compile this workspace: the server's -sys crates
+      # probe for native libraries in their build scripts, and stop the build
+      # without them. Each package is here for the server alone:
       #
-      #   - the server links D-Bus (bluer) and ALSA (rodio -> cpal);
-      #   - the mobile crate pulls dioxus-desktop -> wry on a host build, which
-      #     drags in the whole GTK/WebKit stack even though the app targets
-      #     Android. libxdo comes from muda (menus), libssl from tungstenite.
+      #   - libdbus-1-dev: bluer talks to BlueZ over D-Bus;
+      #   - libpipewire-0.3-dev: pipewire-rs links libpipewire-0.3;
+      #   - clang, libclang-dev: pipewire-rs generates its bindings with bindgen,
+      #     which loads libclang and needs clang's resource headers (#110);
+      #   - pkg-config: how the -sys crates' build scripts find the two libraries.
       #
-      # The pkg-config names were read from the build script output, not guessed:
-      # webkit2gtk-4.1, javascriptcoregtk-4.1, libsoup-3.0.
+      # The frontend adds nothing: its renderer is an Android-only dependency, so
+      # a host build compiles no dioxus-desktop, wry or GTK/WebKit stack (#175).
       - name: Install native dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libdbus-1-dev \
-            libasound2-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libjavascriptcoregtk-4.1-dev \
-            libsoup-3.0-dev \
-            libxdo-dev \
-            libssl-dev
+            libpipewire-0.3-dev \
+            libclang-dev \
+            clang
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned, not `@stable`: a new stable release brings new clippy lints, and
+      # `-D warnings` turns them into failures a local run on an older toolchain
+      # never sees (#66's pull request failed on `chunks_exact_to_as_chunks`,
+      # new in 1.98). Bump it on purpose, with `rustup update` on the dev PC.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.98.1
           components: rustfmt, clippy
+          targets: aarch64-linux-android, wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
 
-      # The three commands from CLAUDE.md, verbatim. --workspace is explicit rather
+      # The Android lint compiles `ring`'s C for aarch64-linux-android (#196),
+      # with the NDK's clang: scripts/clippy.sh reads ANDROID_NDK_HOME. The same
+      # NDK as release.yml's, installed the same way; `packages` is set because
+      # the action's default names the `tools` package Google removed (2026-09).
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install the NDK
+        run: |
+          sdkmanager --install "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >>"$GITHUB_ENV"
+
+      # The three gates from CLAUDE.md, verbatim. --workspace is explicit rather
       # than load-bearing: the root is a virtual manifest since the mobile crate moved
       # into blue2th-frontend/, so a bare `cargo test` already runs every member. It
       # was load-bearing when the root was a package. Keeping it means the command
@@ -60,22 +84,120 @@ jobs:
       - name: fmt
         run: cargo fmt --check
 
+      # Host, Android and wasm (#167): code that only one target uses is gated
+      # with `cfg` rather than left as a dead-code allowance, and native-only
+      # code must be gated, not left as a wasm warning. The Android run needs
+      # the NDK installed above: clippy does not link, but `ring`'s build script
+      # compiles C for the target.
       - name: clippy
-        run: |
-          cargo clippy --workspace --all-targets -- \
-            -D warnings \
-            -W clippy::unwrap_used \
-            -W clippy::expect_used \
-            -W clippy::panic \
-            -W clippy::todo \
-            -W clippy::unreachable \
-            -W clippy::unimplemented
+        run: scripts/clippy.sh
 
       # assets/tailwind.css is generated and untracked, but build.rs creates an
       # empty one when missing, so a fresh clone can run the tests as is.
       # One test is #[ignore]d: it needs a live PipeWire daemon.
       - name: test
         run: cargo test --workspace
+
+  # The browser build (#159), as the release ships it (#161): optimised, and
+  # checked by the script release.yml runs. `cargo test` never compiles for
+  # wasm, the wasm lint runs in the quality job, and a debug build would not
+  # exercise `wasm-opt`, whose failure this job is the first to see.
+  web:
+    name: "Frontend: browser build"
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # Same pin as the quality job: the bundle must build with the toolchain
+      # the lint ran on.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Same dx as release.yml: the web build must use the CLI the app ships with.
+      - uses: cargo-bins/cargo-binstall@v1.31.0
+
+      - name: Install dioxus-cli 0.7.10
+        run: cargo binstall -y dioxus-cli@0.7.10
+
+      # No feature flags: the crate has no default feature to drop, and dx
+      # enables `web` itself for --platform web (observed with dx 0.7.10). The
+      # Android-only dioxus entry, which carries `mobile`, is inactive on wasm.
+      #
+      # The output directory goes first: the cache can restore an older build,
+      # and dx leaves its hashed files next to the new ones.
+      # `--debug-symbols false`: with them, `wasm-opt` fails on the DWARF rustc
+      # emits. dx 0.7.10 then logs the failure and exits 0, so its log is kept
+      # for the check below; `pipefail`, or a failed dx would pass as `tee`.
+      - name: dx build (web, release)
+        run: |
+          set -o pipefail
+          rm -rf target/dx/blue2th-frontend/release/web
+          dx build --platform web --package blue2th-frontend --release --debug-symbols false 2>&1 \
+            | tee "$RUNNER_TEMP/dx-web.log"
+
+      - name: Check the bundle
+        run: scripts/check-web-bundle.sh target/dx/blue2th-frontend/release/web/public "$RUNNER_TEMP/dx-web.log"
+
+      # For the `e2e` job: the bundle it drives is the one checked here.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blue2th-web
+          path: target/dx/blue2th-frontend/release/web/public
+          if-no-files-found: error
+          retention-days: 1
+
+  # The browser frontend, served by the real server and driven in Chromium
+  # (#49). scripts/e2e.sh is what a developer runs too: it builds the container
+  # that stands for the PC, with a mocked BlueZ and a real PipeWire.
+  e2e:
+    name: "Frontend: end-to-end tests"
+    runs-on: ubuntu-latest
+    needs: web
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # What building the server needs; the `quality` job says why for each.
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            clang
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: blue2th-web
+          path: ${{ runner.temp }}/web
+
+      - name: End-to-end tests
+        env:
+          E2E_WEB_DIR: ${{ runner.temp }}/web
+        run: scripts/e2e.sh
+
+      # The trace of each failed scenario, its screenshot and the log of each
+      # part: `npx playwright show-trace trace.zip` replays it.
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: e2e-failures
+          path: target/e2e
+          if-no-files-found: ignore
+          retention-days: 7
 
   scripts:
     name: "Release scripts: shell tests"
@@ -94,13 +216,24 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # `packages` is set because the action's default, `tools platform-tools`,
+      # names the legacy `tools` package Google removed from the SDK repository
+      # (2026-09); with it, sdkmanager exits 1 before any step of ours runs.
+      # `packages` is set because the action's default, `tools platform-tools`,
+      # names the legacy `tools` package Google removed from the SDK repository
+      # (2026-09); with it, sdkmanager exits 1 before any step of ours runs.
       - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
 
       - name: Install build-tools
         run: sdkmanager --install "build-tools;36.0.0"
 
       - name: Run the shell tests
         run: BUILD_TOOLS_VERSION=36.0.0 scripts/tests/run.sh
+
+      - name: Every workflow limits its GITHUB_TOKEN
+        run: scripts/check-workflow-permissions.sh
 
   # Security advisories, the licence allowlist, duplicate crates and crate
   # sources, per deny.toml. The licence check is what makes the librespot rule
@@ -115,6 +248,9 @@ jobs:
         with:
           command: check advisories licenses bans sources
 
+  # The repository conventions (#180), the SPDX header among them. The job
+  # checks more than its name says, and keeps the name anyway: the develop and
+  # main rulesets require this check by that name.
   licence-headers:
     name: Every .rs carries the SPDX header
     runs-on: ubuntu-latest
@@ -122,18 +258,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The current split existed because the header was applied by hand: a whole
-      # crate had none, plus one stray file that did. Without a gate it drifts back.
-      - name: Check the header is the first line of every tracked .rs
-        run: |
-          expected='// SPDX-License-Identifier: MIT OR Apache-2.0'
-          missing=$(git ls-files '*.rs' | while read -r f; do
-            head -1 "$f" | grep -qxF "$expected" || echo "  $f"
-          done)
-          if [ -n "$missing" ]; then
-            echo "Missing or misplaced SPDX header — it must be the first line:"
-            echo "$missing"
-            echo
-            echo "Expected exactly: $expected"
-            exit 1
-          fi
+      # No native dependencies: the xtask builds no -sys crate, and `cargo run
+      # --package xtask` builds nothing else of the workspace.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      # -D warnings: a rule set to `warn` for local work still fails here.
+      - name: Check the repository conventions
+        run: cargo check-conventions -D warnings

@@ -39,6 +39,8 @@ fn known_salon() -> AppSettings {
             token: Some("salon-token".to_string()),
             pairing: PairingMethod::Code,
             id: Some(SALON_ID.to_string()),
+            config_pending: false,
+            pin: None,
         }],
         active: Some(0),
         auto_repair_url: true,
@@ -248,6 +250,8 @@ fn test_reconcile_matches_on_the_id_before_the_url() {
         token: None,
         pairing: PairingMethod::Code,
         id: Some("bureau-backend-id".to_string()),
+        config_pending: false,
+        pin: None,
     });
     assert_eq!(
         settings::reconcile(
@@ -452,6 +456,8 @@ fn test_adopting_ids_is_idempotent_and_never_reassigns_one() {
         token: None,
         pairing: PairingMethod::Code,
         id: None,
+        config_pending: false,
+        pin: None,
     });
     let impostor = found(Some(SALON_ID), "Bureau", "http://192.168.1.42:4000");
     assert!(!settings.adopt_discovered_ids(std::slice::from_ref(&impostor)));
@@ -481,7 +487,9 @@ fn test_adopting_ids_ignores_an_idless_or_malformed_service() {
 // ── The JNI/network boundary, from the outside ───────────────────────────────
 
 // Criterion: the Search button's enabled state is a pure function over the
-// cached preflight verdict — no JNI call happens to render it.
+// cached preflight verdict — no JNI call happens to render it. The host can
+// browse, so the verdict alone decides here; the browser's case, where it
+// cannot (#159), is tested inline against `search_enabled_on`.
 #[test]
 fn test_search_button_state_derives_from_the_preflight_verdict() {
     assert!(discovery::search_enabled(true));

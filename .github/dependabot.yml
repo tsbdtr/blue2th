@@ -1,4 +1,4 @@
-# Dependabot: weekly, two ecosystems, pull requests titled so that the
+# Dependabot: weekly, three ecosystems, pull requests titled so that the
 # Conventional Commits check (pr-title.yml) accepts them.
 version: 2
 updates:
@@ -14,6 +14,14 @@ updates:
     groups:
       cargo-minor-and-patch:
         update-types: ["minor", "patch"]
+
+  # Playwright, which drives the end-to-end tests. Nothing shipped depends on it.
+  - package-ecosystem: npm
+    directory: /e2e
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
 
   - package-ecosystem: github-actions
     directory: /

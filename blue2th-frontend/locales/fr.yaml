@@ -6,10 +6,15 @@ server:
   online: "Backend connecté"
   offline: "Backend injoignable"
   not_paired: "Cette backend n'est pas appairée. Touchez pour l'appairer."
+  identity_changed: "L'identité de ce backend a changé. Touchez pour l'appairer de nouveau."
+  identity_changed_error: "L'identité de ce backend a changé : appairez-le de nouveau."
+  pairing_refused: "Code refusé : erroné, expiré ou déjà utilisé. Lancez blue2th-server --pair pour en obtenir un nouveau."
+  pairing_rate_limited: "Trop de tentatives d'appairage : patientez quelques secondes, puis réessayez."
 
 protocol:
   backend_too_old: "Ce backend est trop ancien pour l'application. Mettez à jour le backend sur le PC."
   backend_too_new: "Ce backend est plus récent que l'application. Mettez à jour l'application sur le téléphone."
+  reload_page: "La page ne correspond plus à la version du backend. Rechargez la page."
 
 device:
   disconnect: "Déconnecter"
@@ -76,6 +81,8 @@ app_settings:
   restore_during_playback_hint: "Un appareil qui revient est réutilisé aussitôt. Le son se coupe un instant quand le routage change."
   auto_reconnect: "Reconnecter tout seul"
   auto_reconnect_hint: "La backend rappelle un appareil mémorisé jusqu'à ce qu'il réponde, pour qu'il soit prêt sans que vous touchiez à rien."
+  section_backend: "Backend"
+  pair_browser_hint: "Appairez ce navigateur pour voir et modifier les réglages de la backend."
   section_pairing: "Appairage"
   pairing_method: "Méthode d'appairage"
   pairing_method_code: "Saisir un code"

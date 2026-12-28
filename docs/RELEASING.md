@@ -32,9 +32,12 @@ Three rulesets, with no bypass actor on the branches — on a solo repository a
 bypass is the same as no rule:
 
 - **`develop`** and **`main`**: a pull request is required, merged with a merge
-  commit; the five CI checks must pass (`fmt, clippy, test`, the SPDX header,
-  the release scripts' shell tests, `cargo deny`, the PR title); force pushes
-  and deletion are blocked. A direct push is refused with `GH013`.
+  commit; the required CI checks must pass (`fmt, clippy, test`, the SPDX header,
+  the release scripts' shell tests, `cargo deny`, the PR title, the browser build,
+  the end-to-end tests); force pushes and deletion are blocked. A direct push is
+  refused with `GH013`. The browser build is required on its own because the
+  end-to-end tests depend on it: when it fails they are skipped, and GitHub lets
+  a skipped check through.
 - **Tags `v*`**: nobody deletes or moves a release tag, and only the repository
   owner creates one. A release that needs redoing is a new patch version, never
   a re-pointed tag: once public, someone may already have downloaded it.
@@ -45,7 +48,7 @@ They are managed on GitHub under *Settings → Rules*, or through
 ## Making a release
 
 A `vX.Y.Z` tag on `main` produces a GitHub Release carrying a signed APK and a
-server binary, each with its SHA-256 and, once the repository is public, a
+server tarball, each with its SHA-256 and, once the repository is public, a
 build-provenance attestation. The
 workflow is `.github/workflows/release.yml`; the logic that can be tested lives
 in the shell scripts under `scripts/`, with their tests under `scripts/tests/`
@@ -63,11 +66,12 @@ By hand, in this order:
    gh workflow run release.yml --ref develop && gh run watch
    ```
    The same build jobs run, from the workspace version, with the real secrets;
-   the two files are uploaded as workflow artifacts; the publish job is skipped.
+   the two files, and the browser frontend the tarball packs, are uploaded as
+   workflow artifacts; the publish job is skipped.
    This is the only way to exercise the workflow file itself, and it costs
-   nothing if it fails. (`workflow_dispatch` only reaches a workflow that
-   exists on the default branch, so a change to `release.yml` is rehearsed
-   after its pull request lands, not from its branch.)
+   nothing if it fails. A change to `release.yml` can be rehearsed from its own
+   branch, before its pull request lands: `--ref <branch>` runs that branch's
+   version of the file.
 3. Deliver `develop` to `main` through a pull request, and merge it — with a
    merge commit, the only method the repository allows. The merge is the human
    step; the CI checks run on this pull request like on any other:
@@ -94,8 +98,13 @@ What the tag triggers:
   `[workspace.package] version`; `scripts/version-code.sh` derives the Android
   `versionCode` from it. Pre-release tags (`v0.1.0-rc1`) are refused: the
   `versionCode` formula cannot encode them.
+- **Browser frontend** (the `web` job): `dx build --platform web --package
+  blue2th-frontend --release --debug-symbols false`, from an emptied output
+  directory, then `scripts/check-web-bundle.sh` on the result (below). The
+  bundle is a workflow artifact for the next job, not a file of the Release.
 - **Server binary**: `cargo build --release -p blue2th-server` on `ubuntu-latest`,
-  with the same native packages as `ci.yml`. Packed with both licence texts as
+  with the same native packages as `ci.yml`. It waits for the `web` job, and
+  packs the binary, both licence texts and the bundle, as `web/`, into
   `dist/<version>/blue2th-server-<version>-x86_64-linux-gnu.tar.gz`.
 - **APK**: `dx build --platform android --package blue2th-frontend --release --target aarch64-linux-android`
   with `dioxus-cli` pinned at `0.7.10` (the pin exists because the frozen
@@ -107,11 +116,15 @@ What the tag triggers:
   and compares it with the derived one. The `--target` is explicit because
   `dx` otherwise builds for the host architecture — x86_64 on the runner, the
   emulator ABI — and the phone refuses the APK.
-- **Publish**: only on a tag ref. Both artifacts are downloaded into
+- **Publish**: only on a tag ref. The tarball and the APK are downloaded into
   `dist/<version>/`, `sha256sum` writes `SHA256SUMS` there with bare file
   names, build provenance is attested on the signed files, then
   `gh release create` uploads both artifacts and the checksums, with release
   notes carrying the verification commands and the certificate fingerprint.
+  The generated part of the notes is grouped by labels that `pr-title.yml`
+  derives from each pull request's Conventional Commits type
+  (`.github/release.yml`), so a `feat:` lands under *New features* without
+  anyone labelling by hand.
   A failure here publishes nothing: the two artifacts stay on the run, and the
   tag can be deleted and posed again once the cause is fixed.
 
@@ -120,6 +133,33 @@ repository root. `.gitignore` already covers `dist/`, so a local rehearsal of
 the same commands leaves a clean tree; a stray output at the root would be
 swept into the next `git add -A`. `scripts/tests/run.sh` fails any test that
 leaves a file there for the same reason.
+
+### Checking the browser frontend
+
+`dx` 0.7.10 exits 0 when `wasm-opt` fails: it logs the error and leaves the
+unoptimised `.wasm` in place, more than twice the size. Its exit code is
+therefore not enough, and `scripts/check-web-bundle.sh <public dir> <dx log>`
+decides, in the release and in the `web` job of `ci.yml`, which builds the same
+bundle on every pull request. Two of its checks look for that failure:
+
+- the build's log holds `wasm-opt failed`;
+- a `.wasm` still holds debug sections (`.debug_*`).
+
+Either alone is refused. The log only knows about the build it captured, and
+the sections only about a bundle built with debug information. Neither sees a
+`.wasm` that `dx` never tried to optimise.
+
+`--debug-symbols false` is what keeps `wasm-opt` from failing: without it, a
+release build carries DWARF that the `wasm-opt` of `dx` 0.7.10 aborts on
+(`compile unit size was incorrect`), with rustc 1.98.1.
+
+The script also refuses a missing or empty `index.html`, an `assets/` without a
+`.wasm`, and a file under `assets/` without its `.br`, which `[web]
+pre_compress` in `Dioxus.toml` has `dx` write. It exits 1 on a defect, and 2
+when it could not check: a missing or unreadable input, or an empty log.
+
+The output directory is emptied before the build because `dx` leaves the hashed
+files of earlier builds there, and they would ship.
 
 ## Verifying a download
 

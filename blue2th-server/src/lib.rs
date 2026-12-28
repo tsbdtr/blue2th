@@ -8,6 +8,7 @@
 //! `docs/ARCHITECTURE.md`.
 
 use std::{
+    collections::HashSet,
     convert::Infallible,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -27,10 +28,11 @@ use axum::{
     Json, Router,
 };
 use blue2th_proto::{
-    AdapterInfo, AuthCallbackRequest, AuthUrlResponse, ClientPresence, ConfigRequest, DeviceInfo,
-    HealthStatus, OffsetRequest, PairRequest, PairResponse, PlaybackState, PlaybackStatus,
+    AdapterInfo, AudioGraphStatus, AuthCallbackRequest, AuthUrlResponse, ClientPresence,
+    ConfigRequest, DeviceInfo, HealthStatus, OffsetRequest, PairFinishRequest, PairFinishResponse,
+    PairRequest, PairResponse, PairStartRequest, PairStartResponse, PlaybackState, PlaybackStatus,
     PresenceRequest, ServerConfig, SpeakerTarget, SpotifyAuthState, SpotifyState, SpotifyStatus,
-    TargetsState, VolumeRequest,
+    SpotifyVolumeRequest, TargetsState, VolumeRequest,
 };
 use futures::{Stream, StreamExt};
 use tokio::sync::Mutex;
@@ -40,25 +42,39 @@ pub mod audio;
 pub mod auth;
 mod bluetooth;
 pub mod config;
+pub mod graph;
+pub mod graph_pw;
 pub mod identity;
+pub mod listener;
 pub mod reconnect;
+mod router_actor;
+pub mod router_handle;
 pub mod spotify;
 pub mod spotify_auth;
+pub mod spotify_volume;
 mod state_store;
 pub mod targets;
+pub mod tls;
+pub mod tone;
 pub mod watchdog;
+pub mod web_ui;
 
-use audio::{AudioEngine, AudioError, RodioOutput};
+use audio::{AudioEngine, AudioError};
 use auth::AuthStore;
+use router_handle::{RouterError, RouterHandle};
 use spotify::{SpotifyBackend, SpotifyError};
 use spotify_auth::{SpotifyApiError, SpotifyAuth, Transport};
 use targets::{SelectError, SpeakerTargets};
 
 /// Shared application state injected through the Axum router (no globals).
 #[derive(Clone)]
-struct AppState {
+pub struct AppState {
     /// The audio engine, guarded for concurrent access.
     engine: Arc<Mutex<AudioEngine>>,
+    /// The way to the routing logic, which the graph thread owns and runs one
+    /// message at a time (#147). Nothing is held while a message waits: the
+    /// handle sends, and the caller's task is suspended until the answer.
+    router: RouterHandle,
     /// The user's playback-target selection (0–2 speakers + offsets). `/play`
     /// derives its routing mode from this; an empty selection (`Idle`) is
     /// rejected with a 4xx so a stream never starts with nowhere to go.
@@ -94,6 +110,10 @@ struct AppState {
     /// any explicit transport command from the app clears it, so a pause the user
     /// asked for is never undone by a speaker coming back.
     backend_paused_sources: Arc<AtomicBool>,
+    /// The Spotify Connect volume policy (#58): the level the user chose, and
+    /// whether a `librespot` respawn has reset it since. The now-playing poll
+    /// runs it and performs the write it asks for.
+    spotify_volume: Arc<Mutex<spotify_volume::Policy>>,
 }
 
 /// One route the backend serves, as a (method, path template) pair plus whether
@@ -110,8 +130,32 @@ pub struct RouteSpec {
     /// Axum path template, e.g. `/devices/{addr}/connect`.
     pub path: &'static str,
     /// Whether the route answers without `Authorization: Bearer <token>`.
-    /// Only `GET /health` and `POST /pair` may be public.
+    /// Only `GET /health` and the pairing routes (`POST /pair`, `/pair/start`,
+    /// `/pair/finish`) may be public.
     pub public: bool,
+    /// Where the route is mounted: at the root, or under
+    /// [`blue2th_proto::API_PREFIX`] (#166). `path` stays prefix-free either way.
+    pub mount: Mount,
+}
+
+/// Where a [`RouteSpec`] is mounted in the router (#166).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mount {
+    /// Served at `path` itself — `GET /health`, which carries the version
+    /// handshake and must answer whatever contract the caller speaks.
+    Root,
+    /// Served at [`blue2th_proto::API_PREFIX`] followed by `path`.
+    Api,
+}
+
+impl RouteSpec {
+    /// The path the router serves this route at, prefix included.
+    pub fn full_path(&self) -> String {
+        match self.mount {
+            Mount::Root => self.path.to_string(),
+            Mount::Api => format!("{}{}", blue2th_proto::API_PREFIX, self.path),
+        }
+    }
 }
 
 /// Every route the backend serves.
@@ -124,151 +168,199 @@ pub const ROUTES: &[RouteSpec] = &[
         method: "GET",
         path: "/health",
         public: true,
+        mount: Mount::Root,
     },
     RouteSpec {
         method: "POST",
         path: "/pair",
         public: true,
+        mount: Mount::Api,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/pair/start",
+        public: true,
+        mount: Mount::Api,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/pair/finish",
+        public: true,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "GET",
         path: "/adapters",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "GET",
         path: "/devices",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/devices/{addr}/connect",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/devices/{addr}/disconnect",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/devices/{addr}/select",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/devices/{addr}/deselect",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/devices/{addr}/offset",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "GET",
         path: "/targets",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "GET",
         path: "/scan",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/play",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/pause",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/stop",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/volume",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "GET",
         path: "/playback",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/spotify/start",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/spotify/stop",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "GET",
         path: "/spotify/status",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "GET",
         path: "/spotify/auth/url",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/spotify/auth/callback",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "GET",
         path: "/spotify/auth/status",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/spotify/play",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/spotify/pause",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/spotify/next",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/spotify/previous",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "GET",
         path: "/spotify/now-playing",
         public: false,
+        mount: Mount::Api,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/spotify/volume",
+        public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/client/presence",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "GET",
         path: "/config",
         public: false,
+        mount: Mount::Api,
     },
     RouteSpec {
         method: "POST",
         path: "/config",
         public: false,
+        mount: Mount::Api,
     },
 ];
 
@@ -283,62 +375,324 @@ const DEFAULT_BIND: &str = "0.0.0.0:4000";
 /// TCP port the backend listens on.
 const DEFAULT_PORT: u16 = 4000;
 
-/// Env var overriding the bind address; it always wins over the automatic LAN
-/// choice, so an operator can still ask for `0.0.0.0` (or a specific interface).
+/// Env var overriding the bind address in **debug builds only** (#160): the dev
+/// loop sets it once in a shell. Release builds take `--bind` instead, so an
+/// environment inherited by a service cannot move the API to another
+/// interface unnoticed.
 const BIND_ENV: &str = "BLUE2TH_BIND";
 
-/// Run the backend: initialise tracing, bind the socket and serve the router.
-pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// The most pairing codes `--pair <n>` arms at once.
+const MAX_PAIR_COUNT: u32 = 10;
+
+/// Run the backend with its parsed command line: initialise tracing, bind the
+/// socket and serve the router.
+///
+/// The exit code is returned rather than an error when `--exit-if-unpaired`
+/// stopped the server (#197): that stop already logged its own line, and an
+/// error would have `main` print it a second time.
+pub async fn run(cli: Cli) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     init_tracing();
 
-    // A pairing window is opened whenever nobody *can* be paired — a first run,
-    // but also a store that was missing, unreadable or malformed, since the token
-    // minted in its place has just invalidated every paired client — and
-    // otherwise only when the operator asks for one. Arming a code at every
-    // restart would leave the one open door ajar for no reason.
-    let pair_requested = std::env::args().any(|arg| arg == "--pair");
+    // #194: before any store reads or writes its file.
+    let state_dir = state_store::state_dir();
+    match state_store::startup_check(cli.skip_state_permissions_check, state_dir.as_deref()) {
+        state_store::StartupCheck::Check(dir) => {
+            if let Err(refusal) = state_store::check_state_dir(dir) {
+                tracing::error!("{refusal}");
+                return Err(refusal.into());
+            }
+        },
+        state_store::StartupCheck::Skip { warning } => tracing::warn!("{warning}"),
+        state_store::StartupCheck::Nothing => {},
+    }
+
+    // #195: the plain mode and its address are settled before any store reads
+    // or writes its file, so that a refused address writes nothing.
+    let plain = listener::plain_http_choice(
+        std::env::var(listener::PLAIN_HTTP_ENV).ok().as_deref(),
+        cfg!(debug_assertions),
+    );
+    if let Some(warning) = &plain.warning {
+        tracing::warn!("{warning}");
+    }
+    let (addr, scheme) = if plain.enabled {
+        let env_bind = std::env::var(BIND_ENV).ok();
+        match listener::plain_bind(cli.bind.as_deref(), env_bind.as_deref()) {
+            Ok(addr) => (addr, Scheme::Http),
+            Err(refusal) => {
+                tracing::error!("{refusal}");
+                return Err(Box::new(StartRefusal(refusal)));
+            },
+        }
+    } else {
+        (resolve_bind_address(cli.bind.as_deref()), Scheme::Https)
+    };
+
+    // #195: the key before `AuthStore`, so that a refused key mints no token.
+    let key = match startup_tls_key(
+        plain.enabled,
+        state_store::state_store_path(tls::KEY_FILE).as_deref(),
+    ) {
+        Ok(key) => key,
+        Err(refusal) => {
+            tracing::error!("{refusal}");
+            return Err(refusal.into());
+        },
+    };
 
     let mut auth_store = AuthStore::with_store(auth::auth_store_path());
+    if key
+        .as_ref()
+        .is_some_and(|key| must_rotate_token(key.minted, auth_store.minted_a_new_token()))
+    {
+        auth_store.rotate_token();
+        tracing::warn!("{}", token_rotation_notice());
+    }
     let server_name = config::ServerName::with_store(config::name_store_path());
-    let addr = lan_bind_address();
+    let identity = identity::BackendIdentity::with_store(identity::identity_store_path());
+    let detected = preferred_lan_ipv4(&host_ipv4_addresses());
 
-    if auth_store.minted_a_new_token() || pair_requested {
-        let code = auth_store.arm_pairing(std::time::SystemTime::now());
-        tracing::info!(
-            "{}",
-            pairing_banner(&advertised_url(&addr), server_name.name(), &code)
-        );
+    let tls_config = match &key {
+        Some(key) => {
+            let issued = tls::load_or_issue_certificate(
+                state_store::state_store_path(tls::CERT_FILE).as_deref(),
+                &key.key,
+                certificate_ip(&addr, detected),
+                &format!("{}.local", tls::local_host_label(identity.id())),
+                std::time::SystemTime::now(),
+            )?;
+            if let Some(reason) = issued.reissued {
+                tracing::info!("{}", tls::reissue_message(reason));
+            }
+            Some((tls::server_config(&issued.cert, &key.key)?, issued.cert))
+        },
+        None => None,
+    };
+
+    // #197: what `POST /pair/finish` checks the app's confirmation against —
+    // the served key's SPKI hash, or the label when no key is served.
+    auth_store.set_binding(match &key {
+        Some(key) => tls::pairing_binding(&rcgen::PublicKeyData::subject_public_key_info(&key.key)),
+        None => blue2th_proto::pake::Binding::PlainHttp,
+    });
+
+    // The codes are shown one at a time, each when it activates (#197): the
+    // first now, the next ones by the pairing queue task.
+    let mut pairing_queue = None;
+    if let Some(count) = codes_to_arm(&cli, auth_store.minted_a_new_token()) {
+        auth_store.arm_pairing(count, std::time::SystemTime::now());
+        let url = advertised_url_from(&addr, detected, scheme);
+        if let (Some(code), Some(position)) = (auth_store.armed(), auth_store.active_position()) {
+            tracing::info!(
+                "{}",
+                active_pairing_banner(&url, server_name.name(), code.code(), position)
+            );
+        }
+        // Owned copy: the task outlives the name, which the router takes.
+        pairing_queue = Some((url, server_name.name().to_string()));
     } else {
         tracing::info!("this backend is already paired; run with --pair to arm a new code");
     }
+    // At every start, codes armed or not: a browser user needs it on any.
+    if let Some((_, cert)) = &tls_config {
+        tracing::info!(
+            "TLS certificate SHA-256 fingerprint: {}",
+            tls::certificate_fingerprint(&cert.der)
+        );
+    }
 
-    // Published before the router takes ownership of the name, and held for the
-    // whole run: dropping the daemon would withdraw the announcement.
-    let identity = identity::BackendIdentity::with_store(identity::identity_store_path());
-    let record = advertised_service_from(
-        &addr,
-        preferred_lan_ipv4(&host_ipv4_addresses()),
-        identity.id(),
-        server_name.name(),
-    );
+    // Published before the router takes ownership of the name. Dropping the
+    // handle would not withdraw it: `mdns-sd` 0.21.5 implements no `Drop`, and
+    // its thread announces until `shutdown`, so the record lasts the process.
+    let record =
+        advertised_service_from(&addr, detected, identity.id(), server_name.name(), scheme);
     let _mdns = advertise(&record);
 
-    let router = app_with_auth_and_targets(
+    // The registry's speaker sink events drive the branch repair (#80).
+    let (events, graph_events) = tokio::sync::mpsc::unbounded_channel();
+    let mut graph = graph_pw::PipeWireGraph::spawn();
+    graph.watch(events);
+    let (router, state) = app_with_auth_and_targets(
         SpotifyAuth::new(),
         SpeakerTargets::with_store(targets::offsets_store_path()),
         server_name,
         auth_store,
+        RouterHandle::over_graph(graph),
     );
+    spawn_event_repair(state.clone(), graph_events);
+    spawn_confirmation_timer(state.clone());
+
+    // #161: the browser frontend, only when asked for.
+    let router = match &cli.web_ui {
+        None => router,
+        Some(requested) => web_ui::mount_if_servable(
+            router,
+            requested.as_deref(),
+            std::env::current_exe(),
+            &advertised_url_from(&addr, detected, scheme),
+        ),
+    };
+
+    // #197: `--exit-if-unpaired` stops the server through the same path as a
+    // signal, so the sources are stopped before the process exits.
+    let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
+    if let Some((url, name)) = pairing_queue {
+        spawn_pairing_queue(state.clone(), url, name, cli.exit_if_unpaired, exit_tx);
+    }
+    let exit_unpaired = Arc::new(AtomicBool::new(false));
+    let stop = {
+        // Clone of the `Arc`: the stop future records why it resolved.
+        let exit_unpaired = Arc::clone(&exit_unpaired);
+        async move {
+            let unpaired = async {
+                // A queue that ended with a client paired drops the sender:
+                // that is no reason to stop.
+                if exit_rx.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                () = shutdown_signal() => {}
+                () = unpaired => exit_unpaired.store(true, Ordering::SeqCst),
+            }
+        }
+    };
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("blue2th-server listening on http://{addr}");
+    tracing::info!("blue2th-server listening on {}://{addr}", scheme.as_str());
 
-    axum::serve(listener, router).await?;
-    Ok(())
+    if let Some((config, _)) = tls_config {
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        listener::serve(
+            listener,
+            router,
+            listener::plain_router(),
+            acceptor,
+            listener::Limits::PRODUCTION,
+            stop,
+        )
+        .await?;
+        tracing::info!("shutting down: stopping the Spotify source");
+        stop_sources_for_shutdown(&state).await;
+        return unpaired_exit(&exit_unpaired);
+    }
+
+    // The plain mode serves the whole router as before #195.
+    // No graceful drain: the SSE streams never end, so waiting on the open
+    // connections would wait forever. The serve future is simply dropped once
+    // the signal wins, and the sources are stopped before returning.
+    // `ConnectInfo`, so the pairing routes log the peer here too (#197).
+    let served = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::select! {
+        served = axum::serve(listener, served) => served?,
+        () = stop => {
+            tracing::info!("shutting down: stopping the Spotify source");
+            stop_sources_for_shutdown(&state).await;
+        }
+    }
+    unpaired_exit(&exit_unpaired)
 }
 
-/// Publish `record` as `_blue2th._tcp.local.`, returning the daemon that must be
-/// kept alive for the announcement to stand.
+/// What `run` returns once the server stopped: exit status 1 when
+/// `--exit-if-unpaired` stopped it (#197), success otherwise.
+fn unpaired_exit(
+    exit_unpaired: &AtomicBool,
+) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    if exit_unpaired.load(Ordering::SeqCst) {
+        return Ok(std::process::ExitCode::FAILURE);
+    }
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// How often the pairing queue task looks at the active code (#197).
+const PAIRING_QUEUE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Follow the pairing code queue (#197): advance it when the active code
+/// expires, print each code's banner when it activates, log when the queue
+/// has ended, and — with `--exit-if-unpaired` — fire `exit` when it ended with
+/// no client paired. The first code's banner is printed by `run`.
+fn spawn_pairing_queue(
+    state: AppState,
+    url: String,
+    name: String,
+    exit_if_unpaired: bool,
+    exit: tokio::sync::oneshot::Sender<()>,
+) {
+    tokio::spawn(async move {
+        let mut last = state.auth.lock().await.active_position();
+        let mut tick = tokio::time::interval(PAIRING_QUEUE_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let (position, code, failures, paired) = {
+                let mut auth = state.auth.lock().await;
+                auth.advance(std::time::SystemTime::now());
+                (
+                    auth.active_position(),
+                    // Owned copy: the banner is printed once the lock is
+                    // released.
+                    auth.armed().map(|c| c.code().to_string()),
+                    auth.failures(),
+                    auth.paired(),
+                )
+            };
+            if position == last {
+                continue;
+            }
+            last = position;
+            if let (Some(position), Some(code)) = (position, code) {
+                tracing::info!("{}", active_pairing_banner(&url, &name, &code, position));
+                continue;
+            }
+            // The cap logged its own warning when it cancelled the codes.
+            if failures < auth::MAX_PAIRING_ATTEMPTS {
+                tracing::info!("{}", no_code_left_line());
+            }
+            if should_exit_unpaired(exit_if_unpaired, true, paired) {
+                tracing::error!("{}", exit_unpaired_line());
+                let _ = exit.send(());
+            }
+            return;
+        }
+    });
+}
+
+/// Resolves once the process is asked to stop: SIGINT (Ctrl-C) or SIGTERM
+/// (`kill`, systemd). Handlers are registered on the first poll; a failure to
+/// register one leaves that signal to its default action, which still stops
+/// the process — only the `librespot` stop is lost, and the parent-death
+/// signal covers that case.
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                let _ = sigterm.recv().await;
+            },
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+/// Stop every source the server owns before it exits (#122): the Spotify
+/// backend through the same `stop()` `POST /spotify/stop` uses. Returns the
+/// reconciled state. Idempotent: on a stopped backend it reports `Stopped`
+/// again. The PipeWire graph is left in place — it is what keeps the speakers
+/// routed across a restart.
+pub async fn stop_sources_for_shutdown(state: &AppState) -> SpotifyState {
+    let mut spotify = state.spotify.lock().await;
+    // The process is exiting either way, so a failed stop has no error path
+    // worth taking: the reconciled state is still the right thing to report.
+    spotify.stop().unwrap_or_else(|_| spotify.poll_liveness())
+}
+
+/// Publish `record` as `_blue2th._tcp.local.`, returning the daemon's handle.
 ///
 /// Best effort by design: a host with no usable multicast interface still serves
 /// its API perfectly well, and the pairing QR plus manual entry remain the way
@@ -367,11 +721,19 @@ fn advertise(record: &AdvertisedService) -> Option<mdns_sd::ServiceDaemon> {
             // The instance name is cosmetic: the app matches on the TXT id, so a
             // rename never makes the machine look like a different one.
             "blue2th",
-            &format!("{host}.local."),
+            &record.host_name,
             host.as_str(),
             port,
             &properties[..],
         )?;
+        // Watched before the record is registered: the registration starts
+        // the probe that detects a conflict, and the daemon runs commands in
+        // order, so the monitor is in place before any report. A monitor that
+        // cannot be set up costs the warning, never the announcement.
+        match daemon.monitor() {
+            Ok(events) => watch_name_changes(events),
+            Err(e) => tracing::warn!("cannot watch mDNS name conflicts ({e})"),
+        }
         daemon.register(info)?;
         Ok(daemon)
     };
@@ -392,26 +754,123 @@ fn advertise(record: &AdvertisedService) -> Option<mdns_sd::ServiceDaemon> {
     }
 }
 
-/// The address to advertise in the pairing QR, resolving the host's LAN address
-/// itself. See [`advertised_url_from`] for the rule.
-fn advertised_url(bind_addr: &str) -> String {
-    advertised_url_from(bind_addr, preferred_lan_ipv4(&host_ipv4_addresses()))
+/// The TLS key of this start (#195), from the key file at `path`: none in the
+/// plain mode, which reads and writes no key, so that it never mints a key,
+/// a certificate or a token rotation behind a development run.
+fn startup_tls_key(
+    plain: bool,
+    path: Option<&std::path::Path>,
+) -> Result<Option<tls::KeyOutcome>, tls::KeyRefusal> {
+    if plain {
+        return Ok(None);
+    }
+    tls::load_or_create_key(path).map(Some)
 }
 
-/// Pick the URL a pairing QR should carry for a backend bound to `bind_addr`.
-/// Pure, so the wildcard cases are testable without the host's interfaces.
+/// The IP address the certificate carries for a backend bound to `bind_addr`:
+/// the advertised host when it is an IP literal other than the wildcard, and
+/// none otherwise (a host name such as `localhost`, or no LAN address found).
+fn certificate_ip(
+    bind_addr: &str,
+    detected: Option<std::net::Ipv4Addr>,
+) -> Option<std::net::IpAddr> {
+    let (host, _) = advertised_endpoint_from(bind_addr, detected)?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    host.parse::<std::net::IpAddr>()
+        .ok()
+        .filter(|ip| !ip.is_unspecified())
+}
+
+/// A start refused with a message, printed as the message itself when `main`
+/// returns it: the runtime prints a returned error with `Debug`.
+struct StartRefusal(String);
+
+impl std::fmt::Debug for StartRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Display for StartRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StartRefusal {}
+
+/// Log the host-name renames the mDNS daemon makes on a conflict (#195), as
+/// [`NameChangeWarnings`] sorts them. A rename is logged and nothing more: the
+/// certificate keeps the derived name.
+///
+/// The monitor channel is blocking, so it is read on a thread of its own. That
+/// thread lasts as long as the process: the daemon's own thread holds the
+/// sending end until `ServiceDaemon::shutdown`, which nothing calls, and a
+/// dropped `ServiceDaemon` does not stop it (`mdns-sd` 0.21.5 implements no
+/// `Drop`).
+fn watch_name_changes(events: mdns_sd::Receiver<mdns_sd::DaemonEvent>) {
+    let spawned = std::thread::Builder::new()
+        .name("mdns-monitor".to_string())
+        .spawn(move || {
+            let mut warnings = NameChangeWarnings::default();
+            while let Ok(event) = events.recv() {
+                if let mdns_sd::DaemonEvent::NameChange(change) = event {
+                    if let Some(warning) =
+                        warnings.warning_for(change.rr_type, &change.original, &change.new_name)
+                    {
+                        tracing::warn!("{warning}");
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("cannot watch mDNS name conflicts ({e})");
+    }
+}
+
+/// Pick the URL a pairing QR should carry for a backend bound to `bind_addr`
+/// and reached with `scheme`. Pure, so the wildcard cases are testable without
+/// the host's interfaces.
 ///
 /// A backend bound to every interface has no address of its own to hand out, so
 /// the detected LAN one is used: a QR carrying `0.0.0.0` would pair the phone
 /// with nothing. With no LAN address detected either, the bind address is
 /// advertised as-is — a QR that cannot work is still better than none, since the
 /// operator can read the code off the same banner and type it.
-fn advertised_url_from(bind_addr: &str, detected: Option<std::net::Ipv4Addr>) -> String {
+fn advertised_url_from(
+    bind_addr: &str,
+    detected: Option<std::net::Ipv4Addr>,
+    scheme: Scheme,
+) -> String {
+    let scheme = scheme.as_str();
     match advertised_endpoint_from(bind_addr, detected) {
-        Some((host, port)) => format!("http://{host}:{port}"),
+        Some((host, port)) => format!("{scheme}://{host}:{port}"),
         // No host/port pair to resolve (no port at all, or one that is not a
         // number): the bind address is advertised verbatim, as before.
-        None => format!("http://{bind_addr}"),
+        None => format!("{scheme}://{bind_addr}"),
+    }
+}
+
+/// The scheme the backend is reached with (#195): TLS, or the debug-only
+/// plain mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    /// The API is served over TLS.
+    Https,
+    /// The plain, loopback-only development mode.
+    Http,
+}
+
+impl Scheme {
+    /// The scheme as a URL spells it.
+    fn as_str(self) -> &'static str {
+        match self {
+            Scheme::Https => "https",
+            Scheme::Http => "http",
+        }
     }
 }
 
@@ -447,6 +906,8 @@ pub struct AdvertisedService {
     /// when the bind address has no numeric port, which is nothing an mDNS
     /// record could announce.
     pub endpoint: Option<(String, u16)>,
+    /// The host name the record announces (#195), `<label>.local.`.
+    pub host_name: String,
     /// TXT records, keyed by the shared `blue2th_proto` TXT keys.
     pub txt: Vec<(String, String)>,
 }
@@ -462,10 +923,12 @@ fn advertised_service_from(
     detected: Option<std::net::Ipv4Addr>,
     id: &str,
     name: &str,
+    scheme: Scheme,
 ) -> AdvertisedService {
     AdvertisedService {
-        url: advertised_url_from(bind_addr, detected),
+        url: advertised_url_from(bind_addr, detected, scheme),
         endpoint: advertised_endpoint_from(bind_addr, detected),
+        host_name: format!("{}.local.", tls::local_host_label(id)),
         txt: vec![
             (blue2th_proto::TXT_KEY_ID.to_string(), id.to_string()),
             (blue2th_proto::TXT_KEY_NAME.to_string(), name.to_string()),
@@ -473,18 +936,84 @@ fn advertised_service_from(
     }
 }
 
-/// The address the backend binds to: `BLUE2TH_BIND` when set, otherwise the
-/// host's LAN IPv4, otherwise every interface.
+/// Whether a start must mint a new API token (#195), from whether the TLS key
+/// was generated at this start and whether `AuthStore` minted its token.
+///
+/// A key generated next to a reloaded token means the token predates TLS and
+/// travelled in clear. A token `AuthStore` minted itself is already fresh.
+fn must_rotate_token(key_minted: bool, token_minted: bool) -> bool {
+    key_minted && !token_minted
+}
+
+/// The line logged when [`must_rotate_token`] rotated the token.
+fn token_rotation_notice() -> String {
+    "a new TLS key was generated, so the API token was replaced: every client \
+     paired before must pair again"
+        .to_string()
+}
+
+/// The warning logged on an mDNS `NameChange` from `original` to `new`.
+fn name_change_warning(original: &str, new: &str) -> String {
+    format!(
+        "mDNS name conflict: {original} is announced as {new} instead. Probably \
+         another backend publishing the same id, e.g. a copy of this state directory"
+    )
+}
+
+/// Which `NameChange` events earn a warning (#195).
+///
+/// Only a host-name rename does: the host name is derived from the id, so a
+/// conflict on it means another backend publishes the same id. The instance
+/// name `blue2th` is the same on every backend, so two distinct backends on one
+/// LAN conflict on it. `mdns-sd` reports a rename once per interface and per
+/// record type, so each (old, new) pair warns once.
+#[derive(Default)]
+struct NameChangeWarnings {
+    warned: HashSet<(String, String)>,
+}
+
+impl NameChangeWarnings {
+    /// The warning to log for one rename of `original` to `new`, if any.
+    fn warning_for(
+        &mut self,
+        rr_type: mdns_sd::RRType,
+        original: &str,
+        new: &str,
+    ) -> Option<String> {
+        if !matches!(rr_type, mdns_sd::RRType::A | mdns_sd::RRType::AAAA) {
+            return None;
+        }
+        self.warned
+            .insert((original.to_string(), new.to_string()))
+            .then(|| name_change_warning(original, new))
+    }
+}
+
+/// The address the backend binds to with no `--bind`: `BLUE2TH_BIND` when set
+/// in a debug build, otherwise the host's LAN IPv4, otherwise every interface.
 ///
 /// Binding to the LAN address is **defence in depth, not authentication**: it
 /// stops the API being served on other interfaces (a VPN, a laptop's public
 /// one). It does not restrict who on the LAN may connect — that is the bearer
 /// token's job.
 pub fn lan_bind_address() -> String {
-    bind_address(
-        std::env::var(BIND_ENV).ok().filter(|a| !a.is_empty()),
+    resolve_bind_address(None)
+}
+
+/// The address the backend binds to, `--bind` (`cli`) first; see
+/// [`bind_address`] for the precedence. Logs the warning it produces.
+fn resolve_bind_address(cli: Option<&str>) -> String {
+    let env = std::env::var(BIND_ENV).ok();
+    let choice = bind_address(
+        cli,
+        env.as_deref(),
+        cfg!(debug_assertions),
         preferred_lan_ipv4(&host_ipv4_addresses()),
-    )
+    );
+    if let Some(warning) = &choice.warning {
+        tracing::warn!("{warning}");
+    }
+    choice.addr
 }
 
 /// The host's IPv4 addresses, read from the interfaces the OS exposes.
@@ -506,19 +1035,129 @@ fn host_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
         .collect()
 }
 
-/// Pick the bind address from an explicit override and a detected LAN address.
-/// Pure, so the precedence is testable without touching the environment or the
-/// host's interfaces.
-fn bind_address(override_addr: Option<String>, detected: Option<std::net::Ipv4Addr>) -> String {
-    match (override_addr, detected) {
+/// The bind address the backend settles on, plus the warning to log when the
+/// choice ignored something the operator set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BindChoice {
+    /// The `host:port` to bind.
+    addr: String,
+    /// What to tell the operator, e.g. that a release build ignored
+    /// `BLUE2TH_BIND`. `None` when nothing was ignored.
+    warning: Option<String>,
+}
+
+/// Pick the bind address from the `--bind` flag, the `BLUE2TH_BIND` value, the
+/// build mode and a detected LAN address. Pure, so the precedence is testable
+/// without touching the environment or the host's interfaces; `debug` comes
+/// from `cfg!(debug_assertions)` at the call site.
+fn bind_address(
+    cli: Option<&str>,
+    env: Option<&str>,
+    debug: bool,
+    detected: Option<std::net::Ipv4Addr>,
+) -> BindChoice {
+    // An empty env var is unset, never an empty bind address.
+    let env = env.filter(|a| !a.is_empty());
+    let warning = (!debug && env.is_some()).then(|| {
+        format!(
+            "{BIND_ENV} is read only by debug builds and was ignored; \
+             use --bind <host:port> instead"
+        )
+    });
+    let override_addr = cli.or(if debug { env } else { None });
+    let addr = match (override_addr, detected) {
         // An explicit override always wins: the operator knows their network
         // better than a heuristic does.
-        (Some(addr), _) => addr,
+        (Some(addr), _) => addr.to_string(),
         (None, Some(lan)) => format!("{lan}:{DEFAULT_PORT}"),
         // No routable address (no interface up): every interface, with the
         // warning left to the caller. Refusing to start would be worse.
         (None, None) => DEFAULT_BIND.to_string(),
+    };
+    BindChoice { addr, warning }
+}
+
+// The options the backend reads off its command line (#160), parsed by clap
+// (#170). The doc comments below are the `--help` text.
+/// The blue2th backend: plays to several Bluetooth speakers, driven from the
+/// blue2th app.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Parser)]
+#[command(name = "blue2th-server", version)]
+pub struct Cli {
+    /// Arm N pairing codes at start (1 when N is omitted, at most 10)
+    #[arg(
+        long,
+        value_name = "N",
+        num_args = 0..=1,
+        default_missing_value = "1",
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_PAIR_COUNT)),
+        // `-1` is a refused count, not a short flag: refused by the range,
+        // the message names `--pair` instead of an unknown `-1`.
+        allow_negative_numbers = true,
+    )]
+    pub pair: Option<u32>,
+    /// Listen on this address instead of the automatic choice
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        value_parser = clap::builder::TypedValueParser::try_map(
+            clap::builder::NonEmptyStringValueParser::new(),
+            non_blank_bind,
+        ),
+    )]
+    pub bind: Option<String>,
+    /// Start even when the state directory is open to group or others, or
+    /// belongs to another user
+    #[arg(long)]
+    pub skip_state_permissions_check: bool,
+    /// Exit with status 1 when the pairing codes run out with no client
+    /// paired (requires --pair)
+    #[arg(long, requires = "pair")]
+    pub exit_if_unpaired: bool,
+    /// Serve the browser frontend at /, from DIR or, when omitted, from the web
+    /// directory beside the executable
+    // `Some(None)` is the bare option.
+    #[arg(
+        long,
+        value_name = "DIR",
+        value_parser = clap::builder::TypedValueParser::try_map(
+            clap::builder::PathBufValueParser::new(),
+            non_blank_dir,
+        ),
+    )]
+    pub web_ui: Option<Option<std::path::PathBuf>>,
+}
+
+/// Refuse a whitespace-only `--bind`: it passes clap's non-empty check, then
+/// fails only once the socket binds, far from the argument that caused it.
+fn non_blank_bind(value: String) -> Result<String, &'static str> {
+    if value.trim().is_empty() {
+        Err("expects an address, as <host:port>")
+    } else {
+        Ok(value)
     }
+}
+
+/// Refuse a whitespace-only `--web-ui`: it passes clap's non-empty check, and
+/// is a variable left empty far more often than a directory's name.
+fn non_blank_dir(value: std::path::PathBuf) -> Result<std::path::PathBuf, &'static str> {
+    if value.to_string_lossy().trim().is_empty() {
+        Err("expects a directory")
+    } else {
+        Ok(value)
+    }
+}
+
+/// How many pairing codes to arm at start, `None` for none. Pure.
+///
+/// A pairing window is opened whenever nobody *can* be paired — a first run,
+/// but also a store that was missing, unreadable or malformed, since the token
+/// minted in its place has just invalidated every paired client — and
+/// otherwise only when the operator asks for one. Arming a code at every
+/// restart would leave the one open door ajar for no reason. `--pair <n>` sets
+/// the count either way; a fresh token alone arms one.
+fn codes_to_arm(cli: &Cli, minted_a_new_token: bool) -> Option<u32> {
+    cli.pair.or(minted_a_new_token.then_some(1))
 }
 
 /// The best LAN IPv4 among the host's addresses: a routable, non-loopback,
@@ -548,6 +1187,98 @@ pub fn pairing_banner(url: &str, name: &str, code: &str) -> String {
         pairing_qr(&link),
         auth::PAIRING_TTL.as_secs() / 60,
     )
+}
+
+/// The startup banner for every armed code: one [`pairing_banner`] block per
+/// code, numbered `k/n`. With a single code it is exactly [`pairing_banner`].
+pub fn pairing_banners(url: &str, name: &str, codes: &[String]) -> String {
+    let n = codes.len();
+    if n == 1 {
+        return codes
+            .first()
+            .map(|code| pairing_banner(url, name, code))
+            .unwrap_or_default();
+    }
+    codes
+        .iter()
+        .enumerate()
+        .map(|(k, code)| {
+            format!(
+                "\nPairing code {}/{n}:{}",
+                k + 1,
+                pairing_banner(url, name, code)
+            )
+        })
+        .collect()
+}
+
+/// The banner block of the active code, printed when it activates (#197):
+/// `Pairing code k/n` before the block when `n > 1`, exactly
+/// [`pairing_banner`] when `n == 1`. `position` is `(k, n)`.
+pub fn active_pairing_banner(url: &str, name: &str, code: &str, position: (u32, u32)) -> String {
+    let (k, n) = position;
+    if n > 1 {
+        format!("\nPairing code {k}/{n}:{}", pairing_banner(url, name, code))
+    } else {
+        pairing_banner(url, name, code)
+    }
+}
+
+/// `from <ip>`, or `from an unknown address` when there is no peer: the IP
+/// alone, never the port.
+fn from_peer(peer: Option<std::net::SocketAddr>) -> String {
+    match peer {
+        Some(addr) => format!("from {}", addr.ip()),
+        None => "from an unknown address".to_string(),
+    }
+}
+
+/// The line logged when a client paired (#197): the peer's IP without its
+/// port, and ` (code k/n)` when `n > 1`. Never the code, never the token.
+pub fn pair_success_line(peer: Option<std::net::SocketAddr>, position: (u32, u32)) -> String {
+    let (k, n) = position;
+    let line = format!("client paired {}", from_peer(peer));
+    if n > 1 {
+        format!("{line} (code {k}/{n})")
+    } else {
+        line
+    }
+}
+
+/// The line logged when a pairing attempt was refused and counted (#197):
+/// the failure count out of [`auth::MAX_PAIRING_ATTEMPTS`] and the peer's IP
+/// without its port. Never the code.
+pub fn pair_refusal_line(peer: Option<std::net::SocketAddr>, failures: u32) -> String {
+    format!(
+        "pairing attempt refused ({failures}/{}) {}",
+        auth::MAX_PAIRING_ATTEMPTS,
+        from_peer(peer)
+    )
+}
+
+/// The warning logged when the attempt cap cancelled every remaining code
+/// (#197).
+pub fn pairing_cancelled_line() -> String {
+    format!(
+        "pairing codes cancelled after {} failed attempts — run with --pair for new ones",
+        auth::MAX_PAIRING_ATTEMPTS
+    )
+}
+
+/// The line logged when the code queue has ended (#197).
+pub fn no_code_left_line() -> String {
+    "no pairing code left".to_string()
+}
+
+/// The line logged before `--exit-if-unpaired` stops the backend (#197).
+pub fn exit_unpaired_line() -> String {
+    "no client paired: exiting (--exit-if-unpaired)".to_string()
+}
+
+/// Whether the backend must exit with status 1 (#197): `--exit-if-unpaired`
+/// was given, the code queue has ended, and no client paired. Pure.
+pub fn should_exit_unpaired(exit_if_unpaired: bool, queue_ended: bool, paired: u32) -> bool {
+    exit_if_unpaired && queue_ended && paired == 0
 }
 
 /// Render `link` as a QR code in text a terminal can show.
@@ -581,7 +1312,9 @@ pub fn app() -> Router {
         // The real, persisted API token: **no test may call `app()`**, since
         // minting or rotating this would unpair the operator's own phone.
         AuthStore::with_store(auth::auth_store_path()),
+        RouterHandle::over_graph(graph_pw::PipeWireGraph::spawn()),
     )
+    .0
 }
 
 /// Build the router around an explicit Spotify auth driver **and an explicit API
@@ -592,34 +1325,79 @@ pub fn app() -> Router {
 /// There is deliberately no variant that mints its own token: the caller could
 /// not know it, so every guarded route would answer 401 and the test would look
 /// broken for the wrong reason.
+///
+/// For the same reason it touches no audio graph either: its graph is
+/// [`graph_pw::PipeWireGraph::detached`], which errs on every call the way a host
+/// without PipeWire does. A graph over the session's daemon would let a test that
+/// reaches a teardown — deselecting the last speaker does — destroy
+/// the operator's live `blue2th_combined`.
 pub fn app_with_auth_store(spotify_auth: SpotifyAuth, auth: AuthStore) -> Router {
     app_with_auth_and_targets(
         spotify_auth,
         SpeakerTargets::new(),
         config::ServerName::new(),
         auth,
+        RouterHandle::over_graph(graph_pw::PipeWireGraph::detached()),
+    )
+    .0
+}
+
+/// [`app_with_auth_store`], with the binding `POST /pair/finish` checks the
+/// app's confirmation against (#197): the SHA-256 of the backend's SPKI over
+/// TLS, the plain-HTTP label in the debug mode.
+pub fn app_with_auth_store_and_binding(
+    spotify_auth: SpotifyAuth,
+    mut auth: AuthStore,
+    binding: blue2th_proto::pake::Binding,
+) -> Router {
+    auth.set_binding(binding);
+    app_with_auth_store(spotify_auth, auth)
+}
+
+/// [`app_with_auth_store`], also handing back the [`AppState`] the router was
+/// built around, so a test can drive the shutdown path against the very same
+/// `SpotifyBackend` the routes hold (#122). Detached from any audio graph, like
+/// [`app_with_auth_store`].
+pub fn app_with_auth_store_and_state(
+    spotify_auth: SpotifyAuth,
+    auth: AuthStore,
+) -> (Router, AppState) {
+    app_with_auth_and_targets(
+        spotify_auth,
+        SpeakerTargets::new(),
+        config::ServerName::new(),
+        auth,
+        RouterHandle::over_graph(graph_pw::PipeWireGraph::detached()),
     )
 }
 
-/// Build the router around an explicit Spotify auth driver and an explicit
-/// playback selection, so the on-disk seams stay in the caller's hands.
+/// Build the router around an explicit Spotify auth driver, an explicit
+/// playback selection and an explicit handle onto the audio router, so the
+/// on-disk seams and the audio graph stay in the caller's hands.
 fn app_with_auth_and_targets(
     mut spotify_auth: SpotifyAuth,
     speaker_targets: SpeakerTargets,
     server_name: config::ServerName,
     auth: AuthStore,
-) -> Router {
+    audio_router: RouterHandle,
+) -> (Router, AppState) {
     // The auth driver and the subprocess must start out agreeing with the stored
     // name, or the very first transport call would look up a device nobody
     // advertises.
     spotify_auth.set_device_name(server_name.name());
     let spotify = SpotifyBackend::with_name(server_name.name());
+    // The persisted lock must guard from the first poll on, not from the next
+    // `POST /config`.
+    let mut volume_policy = spotify_volume::Policy::new();
+    volume_policy.set_lock(server_name.spotify_volume_lock());
     let state = AppState {
-        // Real playback output (rodio → PipeWire); the device is opened lazily on
-        // the first `/play`, so building the router stays cheap and CI-safe.
+        // Real playback output: a PipeWire stream pinned to the combined sink
+        // (#66). It connects lazily on the first `/play`, so building the router
+        // stays cheap and CI-safe.
         engine: Arc::new(Mutex::new(AudioEngine::with_output(Box::new(
-            RodioOutput::new(),
+            tone::PipeWireToneOutput::new(spotify::COMBINED_SINK_NAME),
         )))),
+        router: audio_router,
         targets: Arc::new(Mutex::new(speaker_targets)),
         connected: Arc::new(Mutex::new(Vec::new())),
         spotify: Arc::new(Mutex::new(spotify)),
@@ -629,16 +1407,21 @@ fn app_with_auth_and_targets(
         auth: Arc::new(Mutex::new(auth)),
         reconnect: Arc::new(Mutex::new(reconnect::ReconnectTracker::new())),
         backend_paused_sources: Arc::new(AtomicBool::new(false)),
+        spotify_volume: Arc::new(Mutex::new(volume_policy)),
     };
 
     spawn_idle_watchdog(state.clone());
     spawn_auto_reconnect(state.clone());
     spawn_branch_repair(state.clone());
+    spawn_routing_applier(state.clone());
 
     // Built from `ROUTES`, never alongside it: the guard is applied per entry,
     // so a route can only exist here by being listed — and by declaring whether
     // it is public.
     let mut router = Router::new();
+    // The nested router answers its own unknown paths: the page `web_ui::mount`
+    // puts as the outer fallback (#161) must never answer under the API prefix.
+    let mut api = Router::new().fallback(unknown_route);
     for spec in ROUTES {
         let handler = route_handler(spec);
         let handler = if spec.public {
@@ -649,23 +1432,32 @@ fn app_with_auth_and_targets(
                 require_bearer,
             ))
         };
-        router = router.route(spec.path, handler);
+        match spec.mount {
+            Mount::Root => router = router.route(spec.path, handler),
+            Mount::Api => api = api.route(spec.path, handler),
+        }
     }
+    let router = router.nest(blue2th_proto::API_PREFIX, api);
     // No CORS layer at all. The permissive one this replaces answered the
     // preflight for any web page the user happened to open, which made a LAN
-    // service reachable from the internet by proxy. The app is not a browser.
-    router.with_state(state)
+    // service reachable from the internet by proxy. The native app is not a
+    // browser, and the browser frontend shares the API's origin (#161).
+    // Cheap: every field is an `Arc`, and the shutdown path needs the same
+    // handles the routes hold.
+    (router.with_state(state.clone()), state)
 }
 
 /// The handler behind one table entry.
 ///
-/// A `match` rather than a registry: it is exhaustive by construction — a spec
-/// added to `ROUTES` without a handler fails to compile here, which is the point
-/// of building the router from the table.
+/// A `match` rather than a registry. A spec added to `ROUTES` without a handler
+/// still compiles — it falls to the last arm, a 404 — and
+/// `test_every_guarded_route_accepts_a_valid_bearer` fails on it.
 fn route_handler(spec: &RouteSpec) -> axum::routing::MethodRouter<AppState> {
     match (spec.method, spec.path) {
         ("GET", "/health") => get(health),
         ("POST", "/pair") => post(pair),
+        ("POST", "/pair/start") => post(pair_start),
+        ("POST", "/pair/finish") => post(pair_finish),
         ("GET", "/adapters") => get(adapters),
         ("GET", "/devices") => get(devices),
         ("POST", "/devices/{addr}/connect") => post(connect),
@@ -691,6 +1483,7 @@ fn route_handler(spec: &RouteSpec) -> axum::routing::MethodRouter<AppState> {
         ("POST", "/spotify/next") => post(spotify_next),
         ("POST", "/spotify/previous") => post(spotify_previous),
         ("GET", "/spotify/now-playing") => get(spotify_now_playing),
+        ("POST", "/spotify/volume") => post(spotify_volume),
         ("POST", "/client/presence") => post(client_presence),
         ("GET", "/config") => get(get_config),
         ("POST", "/config") => post(set_config),
@@ -700,8 +1493,9 @@ fn route_handler(spec: &RouteSpec) -> axum::routing::MethodRouter<AppState> {
     }
 }
 
-/// Answers a table entry with no handler. Reached only if `ROUTES` gains a line
-/// without one — a 404 rather than an unguarded surprise.
+/// A 404 rather than an unguarded surprise. Two callers: the nested API router's
+/// fallback, for any unknown path under [`blue2th_proto::API_PREFIX`] (#166), and
+/// the last arm of [`route_handler`], for a `ROUTES` entry with no handler.
 async fn unknown_route() -> StatusCode {
     StatusCode::NOT_FOUND
 }
@@ -729,28 +1523,158 @@ async fn require_bearer(
     next.run(request).await
 }
 
-/// `POST /pair` — exchange an armed pairing code for the API token.
+/// The peer address the listener attached to the request (#197), when it
+/// attached one.
+type Peer = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
+
+/// The socket address of a [`Peer`].
+fn peer_addr(peer: Peer) -> Option<std::net::SocketAddr> {
+    peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr)
+}
+
+/// The answer to every refused pairing, on every pairing route: one status and
+/// one body, so no caller can tell a wrong code from a relay, an expired, a
+/// used or a cancelled one.
+fn pairing_refusal(e: auth::PairError) -> AppError {
+    AppError {
+        status: StatusCode::UNAUTHORIZED,
+        message: e.to_string(),
+    }
+}
+
+/// Log what a refused pairing attempt did to the attempt count (#197): one
+/// line when it counted, and the cancellation warning when it reached the cap.
+fn log_counted_refusal(
+    peer: Option<std::net::SocketAddr>,
+    failures_before: u32,
+    failures_after: u32,
+) {
+    if failures_after <= failures_before {
+        return;
+    }
+    tracing::warn!("{}", pair_refusal_line(peer, failures_after));
+    if failures_after >= auth::MAX_PAIRING_ATTEMPTS {
+        tracing::warn!("{}", pairing_cancelled_line());
+    }
+}
+
+/// `POST /pair` — exchange the active pairing code for the API token.
 ///
-/// **The one open door.** Everything protecting the API rests on the code being
-/// armed only briefly, one-shot and attempt-capped; every refusal answers the
-/// same 401 with the same message, so a caller cannot tell an unknown code from
-/// an expired or already-used one.
+/// **An open door**, kept for the browser (#197). Everything protecting the API
+/// rests on the code being armed only briefly, one-shot and attempt-capped;
+/// every refusal answers the same 401 with the same message, so a caller cannot
+/// tell an unknown code from an expired or already-used one.
 async fn pair(
     State(state): State<AppState>,
+    peer: Peer,
     body: axum::body::Bytes,
 ) -> Result<Json<PairResponse>, AppError> {
+    let peer = peer_addr(peer);
     // A malformed body is a client error, not a refused code: nothing was
     // guessed, so distinguishing the two leaks nothing an attacker could use.
     let submitted = serde_json::from_slice::<PairRequest>(&body)
         .map(|req| req.code)
         .map_err(|e| AppError::bad_request(format!("invalid pair body: {e}")))?;
     let mut auth = state.auth.lock().await;
+    let position = auth.active_position();
+    let failures = auth.failures();
     match auth.redeem(&submitted, std::time::SystemTime::now()) {
-        Ok(token) => Ok(Json(PairResponse { token })),
-        Err(e) => Err(AppError {
-            status: StatusCode::UNAUTHORIZED,
-            message: e.to_string(),
-        }),
+        Ok(token) => {
+            tracing::info!("{}", pair_success_line(peer, position.unwrap_or((1, 1))));
+            Ok(Json(PairResponse { token }))
+        },
+        Err(e) => {
+            log_counted_refusal(peer, failures, auth.failures());
+            Err(pairing_refusal(e))
+        },
+    }
+}
+
+/// The most a `start` or `finish` body is read: both carry a few hex fields.
+const PAIR_BODY_LIMIT: usize = 4096;
+
+/// `POST /pair/start` (#197) — open the PAKE session on the active code: the
+/// app's SPAKE2 message in, the session and the backend's message out.
+///
+/// Rate limited per source address, checked before the body is read; a 429
+/// is logged at `debug` only, and counts no failure.
+async fn pair_start(
+    State(state): State<AppState>,
+    peer: Peer,
+    body: axum::body::Body,
+) -> Result<Response, AppError> {
+    let peer = peer_addr(peer);
+    let limited = state
+        .auth
+        .lock()
+        .await
+        .check_start_rate(peer.map(|addr| addr.ip()), std::time::Instant::now());
+    if let Err(wait) = limited {
+        tracing::debug!("pairing start rate limited {}", from_peer(peer));
+        let retry = auth::retry_after_secs(wait).to_string();
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(axum::http::header::RETRY_AFTER, retry)],
+            "too many pairing attempts",
+        )
+            .into_response());
+    }
+    let body = axum::body::to_bytes(body, PAIR_BODY_LIMIT)
+        .await
+        .map_err(|e| AppError::bad_request(format!("invalid pair start body: {e}")))?;
+    let request = serde_json::from_slice::<PairStartRequest>(&body)
+        .map_err(|e| AppError::bad_request(format!("invalid pair start body: {e}")))?;
+    let msg = blue2th_proto::pake::from_hex(&request.msg, blue2th_proto::pake::MESSAGE_LEN)
+        .ok_or_else(|| AppError::bad_request("invalid pair start body: msg"))?;
+    let started = state
+        .auth
+        .lock()
+        .await
+        .start_pake(&msg, std::time::SystemTime::now())
+        .map_err(pairing_refusal)?;
+    Ok(Json(PairStartResponse {
+        session: started.session,
+        msg: blue2th_proto::pake::to_hex(&started.msg),
+    })
+    .into_response())
+}
+
+/// `POST /pair/finish` (#197) — check the app's confirmation over this
+/// backend's binding and, when it holds, answer the backend's own confirmation
+/// and the token.
+async fn pair_finish(
+    State(state): State<AppState>,
+    peer: Peer,
+    body: axum::body::Bytes,
+) -> Result<Json<PairFinishResponse>, AppError> {
+    let peer = peer_addr(peer);
+    let request = serde_json::from_slice::<PairFinishRequest>(&body)
+        .map_err(|e| AppError::bad_request(format!("invalid pair finish body: {e}")))?;
+    let confirm = blue2th_proto::pake::from_hex(&request.confirm, blue2th_proto::pake::CONFIRM_LEN)
+        .ok_or_else(|| AppError::bad_request("invalid pair finish body: confirm"))?;
+    let mut auth = state.auth.lock().await;
+    let binding = auth
+        .binding()
+        .ok_or_else(|| pairing_refusal(auth::PairError::Rejected))?;
+    let position = auth.active_position();
+    let failures = auth.failures();
+    match auth.finish_pake(
+        &request.session,
+        &confirm,
+        &binding,
+        std::time::SystemTime::now(),
+    ) {
+        Ok(finished) => {
+            tracing::info!("{}", pair_success_line(peer, position.unwrap_or((1, 1))));
+            Ok(Json(PairFinishResponse {
+                confirm: blue2th_proto::pake::to_hex(&finished.confirm),
+                token: finished.token,
+            }))
+        },
+        Err(e) => {
+            log_counted_refusal(peer, failures, auth.failures());
+            Err(pairing_refusal(e))
+        },
     }
 }
 
@@ -877,9 +1801,11 @@ async fn auto_reconnect_pass(state: &AppState) {
     }
 }
 
-/// Start the branch repair pass (#75): re-run the routing reconciliation on a
-/// tick, so a speaker whose branch is missing or dead is fed again without the
-/// user deselecting and reselecting it.
+/// Start the safety-net repair pass (#75, #80): re-run the routing
+/// reconciliation every [`audio::SAFETY_NET_TICK`], for what no registry event
+/// reports — the combined sink destroyed by hand, a branch ruled dead. The
+/// speakers' sinks appearing and vanishing are handled by
+/// [`spawn_event_repair`] as they happen.
 ///
 /// A tick of its own rather than work on the `/devices` poll, which runs per
 /// client: the cost would otherwise multiply by the number of connected apps.
@@ -895,8 +1821,124 @@ fn spawn_branch_repair(state: AppState) {
             // whatever the previous run left, nothing is playing yet, and the
             // selection is restored by its own pass. A repair on the first
             // instant would only reconcile against a selection nobody asked for.
-            tokio::time::sleep(audio::BRANCH_REPAIR_TICK).await;
-            branch_repair_pass(&state).await;
+            tokio::time::sleep(audio::SAFETY_NET_TICK).await;
+            branch_repair_pass(&state, audio::PassReason::SafetyNet).await;
+        }
+    });
+}
+
+/// Start the background routing applier (#145): the single task a selection
+/// change hands its routing to, so a change made while the graph does not
+/// answer is applied once it does, rather than dropped at the request's bound.
+///
+/// Each pass reads the routing generation, then the selection, and sends the
+/// two together (#147). A selection that changed while the message waited
+/// moves the generation on: the graph thread answers that message outdated
+/// without running it, and the change has already woken the next pass, which
+/// sends the latest selection. The graph thread never reads the selection
+/// itself.
+fn spawn_routing_applier(state: AppState) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let mut requests = state.router.routing_requests();
+    tokio::spawn(async move {
+        while requests.changed().await.is_ok() {
+            // Marked seen before the generation is read: a request made from
+            // here on wakes another pass, so a stamp it outdates is never the
+            // last one sent.
+            requests.borrow_and_update();
+            let generation = state.router.routing_generation();
+            let speakers = state.targets.lock().await.speakers();
+            match state.router.apply_selection(&speakers, generation).await {
+                Ok(()) => {},
+                Err(RouterError::Outdated) => continue,
+                Err(e) if speakers.is_empty() => {
+                    tracing::warn!("could not tear the combined sink down: {e}");
+                    continue;
+                },
+                Err(e) => {
+                    tracing::warn!("could not re-route after a selection change: {e}");
+                    continue;
+                },
+            }
+            if speakers.is_empty() {
+                continue;
+            }
+            resync_spotify_sink(&state, &speakers).await;
+        }
+    });
+}
+
+/// Start the event consumer (#80): drain the graph's events, and run one repair
+/// pass per drain when at least one of them wakes one for the selection (see
+/// [`audio::wake_for_burst`]). The task ends once every sender is gone and the
+/// queue is drained.
+fn spawn_event_repair(
+    state: AppState,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<graph_pw::GraphEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(first) = events.recv().await {
+            let speakers = state.targets.lock().await.speakers();
+            if let Some(reason) = drain_burst_reason(first, &mut events, &speakers) {
+                branch_repair_pass(&state, reason).await;
+            }
+        }
+    })
+}
+
+/// Drain the burst `first` opens — `first`, then every event already queued
+/// behind it in `events` — and answer the reason the one pass it wakes for
+/// `speakers` carries, if it wakes one (#139).
+fn drain_burst_reason(
+    first: graph_pw::GraphEvent,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<graph_pw::GraphEvent>,
+    speakers: &[blue2th_proto::SpeakerTarget],
+) -> Option<audio::PassReason> {
+    let mut burst = Vec::new();
+    let mut next = Some(first);
+    while let Some(event) = next {
+        tracing::debug!("graph event: {event:?}");
+        burst.push(event);
+        next = events.try_recv().ok();
+    }
+    audio::wake_for_burst(&burst, speakers)
+}
+
+/// Start the confirmation timer (#80): sleep until the router's earliest
+/// confirming reload falls due, then run one pass for it. The due time is the
+/// one the graph thread publishes after every message (#147): the timer sends
+/// nothing to learn it, and with nothing armed it waits for that to change.
+fn spawn_confirmation_timer(state: AppState) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let mut published = state.router.confirmation_due();
+    tokio::spawn(async move {
+        loop {
+            let due = *published.borrow_and_update();
+            let Some(due) = due else {
+                if published.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            };
+            tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+            branch_repair_pass(&state, audio::PassReason::ConfirmationDue).await;
+            // A pass that could not take the reload — nothing playing, a graph
+            // that cannot be read — leaves it due: wait for a new arming or a
+            // gap, rather than spinning on a time already past.
+            if *published.borrow() == Some(due) {
+                tokio::select! {
+                    changed = published.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    },
+                    () = tokio::time::sleep(audio::CONFIRM_GAP) => {},
+                }
+            }
         }
     });
 }
@@ -906,11 +1948,17 @@ fn spawn_branch_repair(state: AppState) {
 /// A graph that already matches the plan is left untouched, so the common case
 /// costs nothing and the audio runs on; a branch that failed to load — the race
 /// where PipeWire had not created the `bluez_output.*` node yet — or one ruled
-/// dead is rebuilt, and rebuilding one branch rebuilds the whole selection (see
-/// `audio::reconcile_branches`), so a repair is a brief cut on the speakers that
-/// were already playing. A failure stays a warning: the next tick simply tries
-/// again, which is what repairs the race.
-async fn branch_repair_pass(state: &AppState) {
+/// dead is loaded again alone, and the speakers already playing are not touched
+/// (see `audio::reconcile_branches`). A failure stays a warning: the next
+/// event, confirmation or safety-net tick tries again.
+///
+/// `reason` is what woke the pass. It is logged only when the pass changed the
+/// graph, so a pass that found everything in place leaves no line.
+///
+/// Answers whether the pass fell back to pausing Spotify (#139), which only a
+/// pass woken by the combined sink's removal ever does, and only when it could
+/// not rebuild the sink or re-target the streams onto it.
+async fn branch_repair_pass(state: &AppState, reason: audio::PassReason) -> bool {
     let speakers = state.targets.lock().await.speakers();
     // "Playing" covers both sources — the local tone and the Spotify backend —
     // exactly as the restore pass reads it: a branch that carries nothing only
@@ -922,14 +1970,84 @@ async fn branch_repair_pass(state: &AppState) {
         let mut spotify = state.spotify.lock().await;
         spotify.poll_liveness().status == SpotifyStatus::Running
     };
-    // The single guard, and it runs before any `pactl`: an idle backend — no
-    // selection, or nothing playing — spawns nothing at all.
+    // The single guard, and it runs before the graph is touched: an idle backend — no
+    // selection, or nothing playing — asks PipeWire nothing at all.
     if !audio::should_repair_branches(&speakers, anything_playing) {
-        return;
+        return false;
     }
-    if let Err(e) = audio::route_for_targets(&speakers) {
-        tracing::warn!("branch repair could not re-route: {e}");
+    // One message, one answer (#147): what the pass logs and falls back on is
+    // read off it, and nothing else is asked of the graph thread. A message
+    // left without an answer — no graph thread, or one that died — is read as
+    // a route that failed.
+    let router_actor::RepairOutcome {
+        routed,
+        changed,
+        retarget_failed,
+    } = match state.router.repair(&speakers).await {
+        Ok(outcome) => outcome,
+        Err(e) => router_actor::RepairOutcome {
+            routed: Err(match e {
+                RouterError::Audio(e) => e,
+                other => AudioError::PipeWire(other.to_string()),
+            }),
+            changed: false,
+            retarget_failed: false,
+        },
+    };
+    let retargeted_ok = !retarget_failed;
+    if let Some(line) = repair_pass_line(&reason, changed, std::time::Instant::now()) {
+        tracing::info!("{line}");
     }
+    let routed_ok = routed.is_ok();
+    if let Err(e) = routed {
+        tracing::warn!("repair pass (woken by: {reason}) could not re-route: {e}");
+    }
+    if !audio::fallback_pause_due(&reason, routed_ok, retargeted_ok) {
+        return false;
+    }
+    // Spotify only (#139): the fallback exists for `librespot`'s stream, which
+    // the session manager moves onto the PC's own speakers once the sink it
+    // asked for is gone.
+    tracing::warn!(
+        "repair pass (woken by: {reason}) could not bring the streams back: pausing Spotify"
+    );
+    let spotify_silenced = pause_spotify_now(state).await;
+    claim_fallback_pause(state, spotify_silenced);
+    true
+}
+
+/// Claim the repair pass's fallback pause (#139) when it silenced a playing
+/// `librespot`. A pause that silenced nothing leaves the claim as it was: a
+/// claim an earlier pause made is still owed its resume.
+fn claim_fallback_pause(state: &AppState, spotify_silenced: bool) {
+    // The fallback never touches the engine, so it has no half to report.
+    if targets::may_claim_pause(spotify_silenced, false) {
+        state.backend_paused_sources.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The line a repair pass woken by `reason` logs once it is done, at `now`;
+/// `None` when it did not change the graph — the safety net runs every 30 s,
+/// and a pass that found everything in place leaves no line.
+///
+/// For a sink that appeared, the line carries the time from the event to `now`:
+/// from the sink's arrival to its branch being loaded, the gap #75's race is
+/// measured by.
+fn repair_pass_line(
+    reason: &audio::PassReason,
+    changed: bool,
+    now: std::time::Instant,
+) -> Option<String> {
+    if !changed {
+        return None;
+    }
+    Some(match reason {
+        audio::PassReason::SinkAppeared { at, .. } => format!(
+            "repair pass (woken by: {reason}) changed the graph {} ms after the event",
+            now.saturating_duration_since(*at).as_millis()
+        ),
+        _ => format!("repair pass (woken by: {reason}) changed the graph"),
+    })
 }
 
 /// Start the idle watchdog: once the now-playing SSE feed has had no reader for
@@ -953,13 +2071,25 @@ fn spawn_idle_watchdog(state: AppState) {
                 let mut spotify = state.spotify.lock().await;
                 spotify.poll_liveness().status == SpotifyStatus::Running
             };
-            // A backgrounded app is frozen by Android, so its feed drops without
-            // the user having left: the grace period follows what the app reported.
-            let grace = watchdog::grace_for(state.sse_watch.presence());
-            if !running || !state.sse_watch.claim_idle_pause(grace) {
+            if !running {
                 continue;
             }
-            tracing::info!("no now-playing reader for {grace:?}: pausing Spotify");
+            // A backgrounded app is frozen by Android, so its feed drops without
+            // the user having left: the grace period follows what the app reported.
+            // Read once, so the log names the presence the grace was derived from.
+            let presence = state.sse_watch.presence();
+            let grace = watchdog::grace_for(presence);
+            let Some(idle) = state
+                .sse_watch
+                .claim_idle_pause(grace, std::time::Instant::now())
+            else {
+                continue;
+            };
+            let idle = idle.as_secs();
+            let grace = grace.as_secs();
+            tracing::info!(
+                "no now-playing reader for {idle}s under {presence:?} (grace {grace}s): pausing Spotify"
+            );
             let mut auth = state.spotify_auth.lock().await;
             if let Err(e) = auth.transport(Transport::Pause).await {
                 // Nothing playing, or no login: not worth more than a trace.
@@ -969,14 +2099,19 @@ fn spawn_idle_watchdog(state: AppState) {
     });
 }
 
-/// `POST /play` — start (or resume) playback of the embedded test file, routed
+/// `POST /play` — start (or resume) playback of the test tone, routed
 /// through the PipeWire combined sink spanning the current target selection. An
 /// empty selection (`Idle`) is rejected (4xx).
 async fn play(State(state): State<AppState>) -> Result<Json<PlaybackState>, AppError> {
     forget_backend_pause(&state);
-    // Snapshot the selection and release the guard before the blocking PipeWire calls.
+    // Snapshot the selection and release the guard before the routing message.
     let speakers = state.targets.lock().await.speakers();
-    audio::route_for_targets(&speakers)?;
+    // Refused here, before anything is sent: with no graph thread at all a
+    // message errs before any router sees the empty selection.
+    if speakers.is_empty() {
+        return Err(AudioError::NoSpeakerConnected.into());
+    }
+    state.router.route(&speakers).await?;
     let mut engine = state.engine.lock().await;
     Ok(Json(engine.play()?))
 }
@@ -1006,7 +2141,8 @@ fn forget_backend_pause(state: &AppState) {
 
 /// `POST /volume` — set the selected speakers' PipeWire sink volume (clamped),
 /// applied to every target sink so both stay in step and round-trip with
-/// `/playback`. An empty selection is rejected (4xx).
+/// `/playback`. An empty selection is rejected (4xx). A set superseded by a
+/// later one answers 200 with the current playback state (#147).
 async fn volume(
     State(state): State<AppState>,
     Json(req): Json<VolumeRequest>,
@@ -1016,11 +2152,18 @@ async fn volume(
     if speakers.is_empty() {
         return Err(AudioError::NoSpeakerConnected.into());
     }
-    for target in &speakers {
-        audio::set_sink_volume(&target.address, req.level)?;
+    let macs: Vec<String> = speakers.into_iter().map(|target| target.address).collect();
+    match state.router.set_sink_volumes(&macs, req.level).await {
+        Ok(()) => {
+            let mut engine = state.engine.lock().await;
+            Ok(Json(engine.set_volume(req.level)?))
+        },
+        // A later request for the same speakers replaced this one before it
+        // started (#147): its level is the one applied, and the one the
+        // engine is told. This reply carries the state as it stands.
+        Err(RouterError::Superseded) => Ok(Json(state.engine.lock().await.poll_state())),
+        Err(e) => Err(e.into()),
     }
-    let mut engine = state.engine.lock().await;
-    Ok(Json(engine.set_volume(req.level)?))
 }
 
 /// `GET /playback` — current playback state, reconciled so it returns to
@@ -1028,18 +2171,39 @@ async fn volume(
 /// of *every* selected speaker: the live sink level when they all agree (so a
 /// change made on a speaker itself is reflected), the commanded level otherwise
 /// — see `audio::reported_volume`.
+///
+/// A read the graph thread did not answer or start in time, a sink list that
+/// cannot be read (#145), or a speaker's level read that fails (#148) is not
+/// a failed poll: the reply carries the commanded level and says the graph is
+/// unresponsive. A listed sink with no level is not a failure.
 async fn playback(State(state): State<AppState>) -> Json<PlaybackState> {
     let mut snapshot = {
         let mut engine = state.engine.lock().await;
         engine.poll_state()
     };
     // Snapshot the selection and release the guard before the PipeWire reads.
-    let speakers = state.targets.lock().await.speakers();
-    let levels: Vec<Option<f32>> = speakers
-        .iter()
-        .map(|target| audio::sink_volume(&target.address))
+    let macs: Vec<String> = state
+        .targets
+        .lock()
+        .await
+        .speakers()
+        .into_iter()
+        .map(|target| target.address)
         .collect();
-    snapshot.volume = audio::reported_volume(&levels, snapshot.volume);
+    // Nothing selected, nothing to read: the graph is not asked.
+    if macs.is_empty() {
+        return Json(snapshot);
+    }
+    match state.router.sink_volumes(&macs).await {
+        Ok(levels) => {
+            snapshot.volume = audio::reported_volume(&levels, snapshot.volume);
+            snapshot.audio_graph = AudioGraphStatus::Responsive;
+        },
+        Err(e) => {
+            tracing::warn!("could not read the speakers' volume: {e}");
+            snapshot.audio_graph = AudioGraphStatus::Unresponsive;
+        },
+    }
     Json(snapshot)
 }
 
@@ -1050,7 +2214,56 @@ async fn spotify_start(State(state): State<AppState>) -> Result<Json<SpotifyStat
     // Snapshot the selection and release the guard before touching the backend.
     let speakers = state.targets.lock().await.speakers();
     let mut spotify = state.spotify.lock().await;
-    Ok(Json(spotify.start(&speakers)?))
+    Ok(Json(start_spotify(&state, &mut spotify, &speakers).await?))
+}
+
+/// Spawn `librespot` through the caller's guard and mark the respawn for the
+/// volume policy (#58): every start is `--initial-volume 100`, so the level the
+/// user chose is gone until the next poll writes it back. Every start site goes
+/// through here, or one path would silently leave the Connect level at full
+/// scale.
+///
+/// The routing is a request: one the graph thread did not start in time, or
+/// did not answer within the request's bound, is a 503, while a routing that
+/// ran and failed is a failed spawn. `librespot` is spawned here, on the
+/// caller's thread, once the routing answered the node to point it at.
+async fn start_spotify(
+    state: &AppState,
+    spotify: &mut SpotifyBackend,
+    speakers: &[SpeakerTarget],
+) -> Result<SpotifyState, AppError> {
+    if spotify.needs_spawn(speakers)? {
+        let resolved = match state.router.route_for_spotify(speakers).await {
+            Ok(resolved) => resolved,
+            Err(RouterError::TimedOut | RouterError::Audio(AudioError::Expired)) => {
+                return Err(AppError::graph_not_answering());
+            },
+            Err(e) => return Err(SpotifyError::Spawn(e.to_string()).into()),
+        };
+        spotify.spawn_towards(&resolved, speakers)?;
+    }
+    state.spotify_volume.lock().await.mark_respawned();
+    Ok(spotify.status())
+}
+
+/// [`start_spotify`] for the background routing applier, whose routing message
+/// carries no start deadline and is waited for without a bound: a respawn
+/// delayed is better than a `librespot` left stopped.
+async fn start_spotify_in_background(
+    state: &AppState,
+    spotify: &mut SpotifyBackend,
+    speakers: &[SpeakerTarget],
+) -> Result<SpotifyState, SpotifyError> {
+    if spotify.needs_spawn(speakers)? {
+        let resolved = state
+            .router
+            .route_for_spotify_in_background(speakers)
+            .await
+            .map_err(|e| SpotifyError::Spawn(e.to_string()))?;
+        spotify.spawn_towards(&resolved, speakers)?;
+    }
+    state.spotify_volume.lock().await.mark_respawned();
+    Ok(spotify.status())
 }
 
 /// `POST /spotify/stop` — deactivate the Spotify source backend (kill the
@@ -1126,6 +2339,39 @@ async fn spotify_transport(state: &AppState, action: Transport) -> Result<Status
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /spotify/volume` — set the Spotify Connect level (#58), 204 on success.
+///
+/// The checks answer in this order: the body (400), then the lock (409, naming
+/// it — a Disconnected backend is a 409 too, and the app must tell them apart),
+/// then the Web API, whose errors map exactly as the transport routes' do.
+async fn spotify_volume(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Result<StatusCode, AppError> {
+    // Parsed leniently so a malformed body is a 400 rather than Axum's 422.
+    let req: SpotifyVolumeRequest = serde_json::from_slice(&body)
+        .map_err(|e| AppError::bad_request(format!("invalid volume body: {e}")))?;
+    if req.percent > 100 {
+        return Err(AppError::bad_request(format!(
+            "volume {} % is above 100",
+            req.percent
+        )));
+    }
+    if state.name.lock().await.spotify_volume_lock() {
+        return Err(AppError::conflict(
+            "the Spotify volume is pinned to 100 by spotify_volume_lock",
+        ));
+    }
+    state
+        .spotify_auth
+        .lock()
+        .await
+        .set_volume(req.percent)
+        .await?;
+    state.spotify_volume.lock().await.on_user_set(req.percent);
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `GET /spotify/now-playing` — Server-Sent Events stream of now-playing
 /// snapshots polled from the Web API. Emits a `now-playing` event per tick; a
 /// Disconnected server keeps the stream alive with keep-alive comments only.
@@ -1133,6 +2379,8 @@ async fn spotify_now_playing(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let auth = state.spotify_auth.clone();
+    // Shared with the stream, which outlives this handler's borrow of `state`.
+    let policy = state.spotify_volume.clone();
     let guard = state.sse_watch.subscribe();
     let stream = async_stream::stream! {
         // Held for the stream's lifetime: whichever way the stream ends (client
@@ -1144,6 +2392,19 @@ async fn spotify_now_playing(
                 guard.now_playing().await
             };
             if let Ok(now_playing) = snapshot {
+                // The policy lock is never held across the Web API call: the
+                // route and the start sites take it too.
+                let action = policy.lock().await.on_observed(now_playing.volume_percent);
+                if let Some(percent) = action {
+                    let written = auth.lock().await.set_volume(percent).await;
+                    match written {
+                        Ok(()) => policy.lock().await.written(),
+                        // The mark stays: the write is retried at the next poll.
+                        Err(e) => tracing::warn!(
+                            "could not restore the Spotify Connect level to {percent} %: {e}"
+                        ),
+                    }
+                }
                 let event = Event::default()
                     .event("now-playing")
                     .json_data(now_playing)
@@ -1166,7 +2427,9 @@ async fn client_presence(
     // Logged: this is the only visible trace that the app's lifecycle hooks are
     // reaching the backend at all (Android does not guarantee `onDestroy`).
     tracing::info!("client presence: {:?}", req.presence);
-    state.sse_watch.set_presence(req.presence);
+    state
+        .sse_watch
+        .set_presence(req.presence, std::time::Instant::now());
     if req.presence == ClientPresence::Gone {
         // The outcome is only used to decide the backend's resume claim, which
         // a closing app makes no promise about: nothing here will resume it.
@@ -1229,6 +2492,7 @@ async fn get_config(State(state): State<AppState>) -> Json<ServerConfig> {
         name: stored.name().to_string(),
         restore_during_playback: stored.restore_during_playback(),
         auto_reconnect: stored.auto_reconnect(),
+        spotify_volume_lock: stored.spotify_volume_lock(),
     })
 }
 
@@ -1244,7 +2508,7 @@ async fn set_config(
     // Parsed leniently so a malformed body is a 400 rather than Axum's 422.
     let req: ConfigRequest = serde_json::from_slice(&body)
         .map_err(|e| AppError::bad_request(format!("invalid config body: {e}")))?;
-    let (name, restore_during_playback, auto_reconnect, resumed) = {
+    let (name, restore_during_playback, auto_reconnect, spotify_volume_lock, resumed) = {
         let mut stored = state.name.lock().await;
         let name = stored
             .set_name(&req.name)
@@ -1252,20 +2516,34 @@ async fn set_config(
         // Applied only once the name was accepted, so a rejected body changes
         // nothing at all.
         stored.set_restore_during_playback(req.restore_during_playback);
-        // Only the off → on edge, never every push: the app re-pushes the whole
-        // config on activation, and re-arming there would reset a running
-        // backoff ladder on each one.
+        // Only the off → on edge, never every push: every push carries the
+        // whole config, so a rename re-sends `auto_reconnect: true`, and
+        // re-arming there would reset a running backoff ladder.
         let resumed = !stored.auto_reconnect() && req.auto_reconnect;
         stored.set_auto_reconnect(req.auto_reconnect);
+        // Absent means "not mentioned", never "off": every push carries the
+        // whole config, and a client without the field must not undo the guard
+        // each time (#58).
+        if let Some(lock) = req.spotify_volume_lock {
+            stored.set_spotify_volume_lock(lock);
+        }
         // Read back rather than echoed: the response reports what the backend
         // actually holds, exactly as it does for the (trimmed) name.
         (
             name,
             stored.restore_during_playback(),
             stored.auto_reconnect(),
+            stored.spotify_volume_lock(),
             resumed,
         )
     };
+    // The policy is what the poll runs: the stored flag alone would not pin
+    // anything until a restart.
+    state
+        .spotify_volume
+        .lock()
+        .await
+        .set_lock(spotify_volume_lock);
     // Switching the setting back on is the user asking for their speakers now:
     // a ladder that ran out (or a hang-up recorded) while it was off must not
     // leave the toggle looking inert.
@@ -1293,8 +2571,11 @@ async fn set_config(
         if let Err(e) = spotify.stop() {
             tracing::warn!("could not stop the Spotify backend before a rename: {e}");
         }
-        if let Err(e) = spotify.start(&speakers) {
-            tracing::warn!("could not restart the Spotify backend after a rename: {e}");
+        if let Err(e) = start_spotify(&state, &mut spotify, &speakers).await {
+            tracing::warn!(
+                "could not restart the Spotify backend after a rename: {}",
+                e.message
+            );
         }
     }
 
@@ -1302,6 +2583,7 @@ async fn set_config(
         name,
         restore_during_playback,
         auto_reconnect,
+        spotify_volume_lock,
     }))
 }
 
@@ -1568,49 +2850,52 @@ async fn set_target_offset(
 }
 
 /// Make a just-changed offset audible without replaying: the offset only exists
-/// as `module-loopback` latency, so it has to be pushed into the live PipeWire
-/// graph. Best-effort — a failure here must not turn a slider drag into an error,
-/// and the new value is applied anyway on the next `/play` or Spotify start.
+/// as the delay of the speaker's branch, so it has to be pushed into the live
+/// PipeWire graph, where it is set on the delay node in place. Best-effort — a
+/// failure here must not turn a slider drag into an error, and the next
+/// reconciliation (the repair tick, `/play`, a Spotify start) retunes the branch
+/// anyway.
+///
+/// A retune the graph thread did not start in time, or did not answer within
+/// the request's bound, is handed to the routing applier (#145, #147): its
+/// pass reconciles every branch to the offsets stored by then, so the latest
+/// one is applied once the graph answers, and a Spotify sink that moved is
+/// resynced there too. Any other failure is the graph's own answer to a
+/// retune that ran, and is only logged.
 async fn apply_offset_live(state: &AppState, addr: &str, speakers: &[SpeakerTarget]) {
     let Some(target) = speakers.iter().find(|s| s.address == addr) else {
         return;
     };
     let plan = audio::combine_sink_plan(speakers);
-
-    // An offset change never moves the target sink, so this does not respawn; it
-    // stays because the target would move if the sink name ever became dynamic.
-    if resync_spotify_sink(state, speakers).await {
-        return;
-    }
-
-    if audio::combined_sink_exists(&plan.sink_name) {
-        let branch = audio::CombineBranch {
-            sink: audio::bluez_sink_prefix(&target.address),
-            latency_ms: audio::branch_latency_ms(target.offset_ms),
-        };
-        if let Err(e) = audio::retune_combined_branch(&plan.sink_name, &branch) {
-            tracing::warn!("could not retune the speaker offset live: {e}");
-        }
+    let branch = audio::CombineBranch {
+        sink: audio::bluez_sink_prefix(&target.address),
+        latency_ms: target.offset_ms,
+    };
+    match state.router.retune(&plan.sink_name, &branch).await {
+        Ok(()) => {},
+        Err(RouterError::TimedOut | RouterError::Audio(AudioError::Expired)) => {
+            state.router.request_routing();
+        },
+        Err(e) => tracing::warn!("could not retune the speaker offset live: {e}"),
     }
 }
 
 /// Respawn `librespot` when the selection moves it to a different sink.
 /// `--device` is fixed at spawn, so re-routing alone would leave it feeding the
-/// sink it was started with. Returns whether it was restarted.
-async fn resync_spotify_sink(state: &AppState, speakers: &[SpeakerTarget]) -> bool {
+/// sink it was started with.
+async fn resync_spotify_sink(state: &AppState, speakers: &[SpeakerTarget]) {
     let mut spotify = state.spotify.lock().await;
     if spotify.poll_liveness().status != SpotifyStatus::Running {
-        return false;
+        return;
     }
     let wanted = spotify::spotify_target_sink(speakers);
     if spotify.current_sink() == Some(wanted.as_str()) {
-        return false;
+        return;
     }
     let _ = spotify.stop();
-    if let Err(e) = spotify.start(speakers) {
+    if let Err(e) = start_spotify_in_background(state, &mut spotify, speakers).await {
         tracing::warn!("could not restart the Spotify backend after a routing change: {e}");
     }
-    true
 }
 
 /// Push a selection change into the live audio graph.
@@ -1618,10 +2903,14 @@ async fn resync_spotify_sink(state: &AppState, speakers: &[SpeakerTarget]) -> bo
 /// Selecting or deselecting a speaker used to only update the stored selection:
 /// the PipeWire routing stayed exactly as it was, so a speaker dropped from the
 /// selection kept receiving the stream and playing on.
+///
+/// The routing itself goes to the background applier (#145), which applies
+/// the selection current when its message starts: a change made while the
+/// graph does not answer is neither lost nor delays the reply.
 async fn apply_selection_change(state: &AppState, speakers: &[SpeakerTarget]) {
     if speakers.is_empty() {
         // Nothing left to play to. Silence both sources, then tear the combined
-        // sink down so no loopback keeps feeding a speaker nobody selected.
+        // sink down so no branch keeps feeding a speaker nobody selected.
         //
         // Spotify is *stopped*, not paused through the Web API: a remote pause
         // returns when Spotify's servers answer, not when `librespot`'s audio
@@ -1644,18 +2933,11 @@ async fn apply_selection_change(state: &AppState, speakers: &[SpeakerTarget]) {
                 tracing::warn!("could not pause playback after the last speaker was dropped: {e}");
             }
         }
-        if let Err(e) = audio::teardown_combined(spotify::COMBINED_SINK_NAME) {
-            tracing::warn!("could not tear the combined sink down: {e}");
-        }
-        return;
     }
-    // Still a target: rebuild the routing so it spans exactly the current
-    // selection (this is what stops feeding a speaker that was just dropped).
-    if let Err(e) = audio::route_for_targets(speakers) {
-        tracing::warn!("could not re-route after a selection change: {e}");
-        return;
-    }
-    resync_spotify_sink(state, speakers).await;
+    // The applier tears the combined sink down on an empty selection, and
+    // otherwise rebuilds the routing so it spans exactly the current one
+    // (this is what stops feeding a speaker that was just dropped).
+    state.router.request_routing();
 }
 
 /// `GET /targets` — the current selection, per-speaker offsets and routing mode.
@@ -1729,6 +3011,24 @@ impl AppError {
         }
     }
 
+    /// A 503 error carrying the given message (#145): the backend is up, but
+    /// something it depends on did not answer in time.
+    fn service_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
+
+    /// The 503 of an audio graph that did not answer the request: the graph
+    /// thread did not answer in time (#145), took the message out of its
+    /// queue too late to start it (#146), or started it and the daemon did not
+    /// answer before its deadline (#147). One answer for all three — the client
+    /// cannot tell them apart, and has nothing different to do.
+    fn graph_not_answering() -> Self {
+        Self::service_unavailable("the audio graph is not answering")
+    }
+
     /// A 409 error carrying the given message: the request collided with the
     /// state of something the backend does not own — a speaker refusing the
     /// bond — rather than with a bug on this side.
@@ -1773,7 +3073,22 @@ impl From<AudioError> for AppError {
         match err {
             // No connected speaker is a precondition failure, not a server bug.
             AudioError::NoSpeakerConnected => AppError::bad_request(err.to_string()),
-            AudioError::Decode(_) | AudioError::PipeWire(_) => AppError::internal(err.to_string()),
+            AudioError::PipeWire(_) => AppError::internal(err.to_string()),
+            // The graph did not answer — the message expired unstarted, or the
+            // daemon stalled on it (#147): unavailable, not a server fault.
+            AudioError::Expired | AudioError::Unanswered => AppError::graph_not_answering(),
+        }
+    }
+}
+
+impl From<RouterError> for AppError {
+    fn from(err: RouterError) -> Self {
+        match err {
+            RouterError::TimedOut => AppError::graph_not_answering(),
+            RouterError::Audio(e) => e.into(),
+            // Neither reaches a handler as an error: `POST /volume` answers a
+            // superseded set 200, and only the applier sends a selection.
+            RouterError::Superseded | RouterError::Outdated => AppError::internal(err.to_string()),
         }
     }
 }
@@ -1839,798 +3154,7 @@ fn init_tracing() {
 }
 
 #[cfg(test)]
-mod tests {
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-    };
-    use blue2th_proto::RoutingMode;
-    use tower::ServiceExt;
+mod tests;
 
-    use super::*; // for `oneshot`
-
-    /// The API token these tests pair with. Held in memory only: after phase 6.4
-    /// no test may build the router through `app()`, which reloads (and, on a
-    /// malformed store, rotates) the operator's real token.
-    const TOKEN: &str = "test-api-token";
-
-    /// A store-free router with a known API token.
-    fn build_app() -> Router {
-        app_with_auth_store(
-            spotify_auth::SpotifyAuth::with_config(None, "blue2th://spotify-callback".to_string()),
-            AuthStore::with_token(TOKEN),
-        )
-    }
-
-    /// An `AppState` with every seam kept off the network and off the hardware:
-    /// a `NullOutput` engine, a `SpotifyBackend` holding no child, and a
-    /// Disconnected `SpotifyAuth` — whose `now_playing`/`transport` fail on the
-    /// missing token before any outbound call. That is what lets the claim's
-    /// lifecycle (`backend_paused_sources`) be driven end to end in a test:
-    /// nothing below it reaches PipeWire, `librespot` or the Web API.
-    ///
-    /// Built by hand rather than through `app_with_auth_and_targets`, which
-    /// returns a `Router` and hides the state these tests have to read back.
-    fn test_state() -> AppState {
-        test_state_with_engine(AudioEngine::new())
-    }
-
-    /// The same fixture around an explicit engine, so a test can supply an
-    /// [`audio::AudioOutput`] that behaves differently from `NullOutput`.
-    fn test_state_with_engine(engine: AudioEngine) -> AppState {
-        AppState {
-            engine: Arc::new(Mutex::new(engine)),
-            targets: Arc::new(Mutex::new(SpeakerTargets::new())),
-            connected: Arc::new(Mutex::new(Vec::new())),
-            spotify: Arc::new(Mutex::new(SpotifyBackend::new())),
-            spotify_auth: Arc::new(Mutex::new(SpotifyAuth::with_config(
-                None,
-                "blue2th://spotify-callback".to_string(),
-            ))),
-            sse_watch: Arc::new(watchdog::SseWatch::default()),
-            name: Arc::new(Mutex::new(config::ServerName::new())),
-            auth: Arc::new(Mutex::new(AuthStore::with_token(TOKEN))),
-            reconnect: Arc::new(Mutex::new(reconnect::ReconnectTracker::new())),
-            backend_paused_sources: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Add the bearer every guarded route requires.
-    fn authorized(builder: axum::http::request::Builder) -> axum::http::request::Builder {
-        builder.header("authorization", format!("Bearer {TOKEN}"))
-    }
-
-    #[tokio::test]
-    async fn test_health_endpoint_returns_ok_status_and_version() {
-        let request = Request::builder()
-            .uri("/health")
-            .body(Body::empty())
-            .expect("build request");
-
-        let response = build_app().oneshot(request).await.expect("router response");
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read body");
-        let parsed: HealthStatus = serde_json::from_slice(&bytes).expect("parse HealthStatus");
-
-        assert_eq!(parsed.status, "ok");
-        assert_eq!(parsed.version, env!("CARGO_PKG_VERSION"));
-    }
-
-    // Criterion: server — `GET /health` announces `protocol` and `protocol_min`
-    // equal to the proto constants, so the app can compare the wire contract
-    // rather than guessing from the release version (#33).
-    #[tokio::test]
-    async fn test_health_endpoint_announces_the_protocol_range() {
-        let request = Request::builder()
-            .uri("/health")
-            .body(Body::empty())
-            .expect("build request");
-
-        let response = build_app().oneshot(request).await.expect("router response");
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read body");
-        let parsed: HealthStatus = serde_json::from_slice(&bytes).expect("parse HealthStatus");
-
-        assert_eq!(
-            parsed.protocol,
-            blue2th_proto::PROTOCOL_VERSION,
-            "the backend must announce the newest contract it speaks"
-        );
-        assert_eq!(
-            parsed.protocol_min,
-            blue2th_proto::MIN_SUPPORTED_PROTOCOL_VERSION,
-            "the backend must announce the oldest client it still serves"
-        );
-    }
-
-    // Criterion (phase 6.1, re-pointed in 6.4): the router still serves
-    // `/targets`, and only the offsets are ever persisted — never the selection,
-    // so a freshly built router reports nothing selected. Built store-free: the
-    // offsets store itself is unit-tested in `targets.rs` against a temp path.
-    #[tokio::test]
-    async fn test_app_builds_with_the_offsets_store_and_restores_no_selection() {
-        let request = authorized(Request::builder().uri("/targets"))
-            .body(Body::empty())
-            .expect("build request");
-
-        let response = build_app().oneshot(request).await.expect("router response");
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read body");
-        let state: TargetsState = serde_json::from_slice(&bytes).expect("parse TargetsState");
-        assert!(
-            state.speakers.is_empty(),
-            "the selection itself must never be restored, got {:?}",
-            state.speakers
-        );
-        assert_eq!(state.routing, RoutingMode::Idle);
-    }
-
-    // Criterion: a `NoSpeakerSelected` error maps to a 400 (precondition failure),
-    // so `POST /spotify/start` with no target rejects the client.
-    #[test]
-    fn test_spotify_no_speaker_selected_maps_to_bad_request() {
-        let err: AppError = SpotifyError::NoSpeakerSelected.into();
-        assert_eq!(err.status, StatusCode::BAD_REQUEST);
-    }
-
-    // Criterion: a `NotFound` spawn error (`BackendMissing`) maps to a 500 with a
-    // clear message ("Spotify backend unavailable").
-    #[test]
-    fn test_spotify_backend_missing_maps_to_internal_error() {
-        let err: AppError = SpotifyError::BackendMissing.into();
-        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    // Criterion: any other spawn failure maps to a 500 carrying the OS message.
-    #[test]
-    fn test_spotify_spawn_error_maps_to_internal_error() {
-        let err: AppError = SpotifyError::Spawn("permission denied".to_string()).into();
-        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    // Criterion (phase 5.2): a transport call while Disconnected maps to 409.
-    #[test]
-    fn test_spotify_api_not_connected_maps_to_conflict() {
-        let err: AppError = SpotifyApiError::NotConnected.into();
-        assert_eq!(err.status, StatusCode::CONFLICT);
-    }
-
-    // Criterion (phase 5.2): a token exchange failure maps to 502 (Bad Gateway).
-    #[test]
-    fn test_spotify_api_exchange_failure_maps_to_bad_gateway() {
-        let err: AppError = SpotifyApiError::Exchange("invalid code".to_string()).into();
-        assert_eq!(err.status, StatusCode::BAD_GATEWAY);
-    }
-
-    // Criterion (phase 5.2): a Premium-required rejection maps to 403 (Forbidden).
-    #[test]
-    fn test_spotify_api_premium_required_maps_to_forbidden() {
-        let err: AppError = SpotifyApiError::PremiumRequired.into();
-        assert_eq!(err.status, StatusCode::FORBIDDEN);
-    }
-
-    // ---- #52: a Bluetooth pairing failure is not a server fault ----
-
-    /// A BlueZ failure as `bluer` reports one, with a message the user can read.
-    fn bluez_error(kind: bluer::ErrorKind, message: &str) -> bluer::Error {
-        bluer::Error {
-            kind,
-            message: message.to_string(),
-        }
-    }
-
-    // Criterion: a pairing failure maps to HTTP 409 — the speaker refused or
-    // timed out, which is a conflict with the speaker's own state, not a bug in
-    // the backend. The app types that status and leaves the row clickable
-    // instead of greying it.
-    //
-    // Deliberately **not** 502: `SpotifyApiError::Exchange | ::Http` already map
-    // there, so sharing the code would have the app read a failed Spotify token
-    // exchange as a refused speaker.
-    #[test]
-    fn test_connect_error_pairing_maps_to_conflict() {
-        let err: AppError = bluetooth::ConnectError::Pairing(bluez_error(
-            bluer::ErrorKind::AuthenticationTimeout,
-            "Authentication Timeout",
-        ))
-        .into();
-
-        assert_eq!(err.status, StatusCode::CONFLICT);
-    }
-
-    // Criterion: 502 stays the Spotify upstream failure alone — a pairing
-    // failure must never answer it again, or the two meanings collapse back
-    // together.
-    #[test]
-    fn test_connect_error_pairing_is_never_bad_gateway() {
-        for err in [
-            bluetooth::ConnectError::Pairing(bluez_error(
-                bluer::ErrorKind::AuthenticationFailed,
-                "Authentication Failed",
-            )),
-            bluetooth::ConnectError::Pairing(bluez_error(
-                bluer::ErrorKind::AuthenticationTimeout,
-                "Authentication Timeout",
-            )),
-        ] {
-            let mapped: AppError = err.into();
-            assert_ne!(
-                mapped.status,
-                StatusCode::BAD_GATEWAY,
-                "502 is the Spotify upstream failure, got {:?}",
-                mapped.message
-            );
-        }
-    }
-
-    // Criterion: every other BlueZ failure keeps HTTP 500, so the app still
-    // greys out a paired speaker that cannot be connected (powered off).
-    #[test]
-    fn test_connect_error_bluetooth_maps_to_internal_error() {
-        let err: AppError = bluetooth::ConnectError::Bluetooth(bluez_error(
-            bluer::ErrorKind::ConnectionAttemptFailed,
-            "br-connection-page-timeout",
-        ))
-        .into();
-
-        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    // Criterion: both arms keep the BlueZ message — it is the only thing telling
-    // the operator (and the logs) what the adapter actually answered.
-    #[test]
-    fn test_connect_error_keeps_the_bluez_message_on_both_arms() {
-        let pairing: AppError = bluetooth::ConnectError::Pairing(bluez_error(
-            bluer::ErrorKind::AuthenticationFailed,
-            "Authentication Failed",
-        ))
-        .into();
-        assert!(
-            pairing.message.contains("Authentication Failed"),
-            "the pairing failure must carry the BlueZ message, got {:?}",
-            pairing.message
-        );
-
-        let other: AppError = bluetooth::ConnectError::Bluetooth(bluez_error(
-            bluer::ErrorKind::Failed,
-            "br-connection-page-timeout",
-        ))
-        .into();
-        assert!(
-            other.message.contains("br-connection-page-timeout"),
-            "any other failure must carry the BlueZ message, got {:?}",
-            other.message
-        );
-    }
-
-    // ---- phase 6.4: LAN bind address and the pairing banner ----
-
-    // Criterion: `lan_bind_address()` yields to `BLUE2TH_BIND` — an operator who
-    // asked for a specific address (or for every interface) always wins.
-    #[test]
-    fn test_bind_address_prefers_the_env_override() {
-        assert_eq!(
-            bind_address(
-                Some("0.0.0.0:4000".to_string()),
-                Some(std::net::Ipv4Addr::new(192, 168, 1, 107))
-            ),
-            "0.0.0.0:4000"
-        );
-    }
-
-    // Criterion: without an override the backend binds its LAN address on the
-    // standard port, rather than every interface.
-    #[test]
-    fn test_bind_address_uses_the_detected_lan_address() {
-        assert_eq!(
-            bind_address(None, Some(std::net::Ipv4Addr::new(192, 168, 1, 107))),
-            format!("192.168.1.107:{DEFAULT_PORT}")
-        );
-    }
-
-    // Criterion (non-nominal): with no LAN address resolvable (no interface up)
-    // the server falls back to `0.0.0.0` rather than refusing to start.
-    #[test]
-    fn test_bind_address_falls_back_to_every_interface() {
-        assert_eq!(bind_address(None, None), DEFAULT_BIND);
-    }
-
-    // Criterion: `lan_bind_address()` prefers a non-loopback IPv4.
-    #[test]
-    fn test_preferred_lan_ipv4_skips_loopback_and_link_local() {
-        let candidates = [
-            std::net::Ipv4Addr::new(127, 0, 0, 1),
-            std::net::Ipv4Addr::new(169, 254, 3, 4),
-            std::net::Ipv4Addr::new(192, 168, 1, 107),
-        ];
-        assert_eq!(
-            preferred_lan_ipv4(&candidates),
-            Some(std::net::Ipv4Addr::new(192, 168, 1, 107))
-        );
-    }
-
-    // Criterion (non-nominal): loopback alone is no LAN address at all, so the
-    // caller falls back to every interface.
-    #[test]
-    fn test_preferred_lan_ipv4_without_a_routable_address_is_none() {
-        assert_eq!(
-            preferred_lan_ipv4(&[std::net::Ipv4Addr::new(127, 0, 0, 1)]),
-            None
-        );
-        assert_eq!(preferred_lan_ipv4(&[]), None);
-    }
-
-    // Criterion: `BLUE2TH_BIND` wins over the automatic choice, end to end.
-    // The single env-mutating test of this binary, like `targets`' XDG one.
-    #[test]
-    fn test_lan_bind_address_yields_to_the_bind_env_var() {
-        std::env::set_var(BIND_ENV, "10.1.2.3:4321");
-        let chosen = lan_bind_address();
-        std::env::remove_var(BIND_ENV);
-        assert_eq!(chosen, "10.1.2.3:4321");
-    }
-
-    // Criterion: the QR is rendered as text the terminal can show — a square
-    // block of lines, not the URL itself.
-    #[test]
-    fn test_pairing_qr_renders_a_text_block() {
-        let link =
-            blue2th_proto::pair_deep_link("http://192.168.1.107:4000", "blue2th-PC", "K7M2QX");
-        let rendered = pairing_qr(&link);
-        let lines: Vec<&str> = rendered.lines().filter(|l| !l.is_empty()).collect();
-        assert!(
-            lines.len() >= 21,
-            "a QR is at least 21 modules across, got {} lines",
-            lines.len()
-        );
-        assert!(
-            lines
-                .windows(2)
-                .all(|w| w[0].chars().count() == w[1].chars().count()),
-            "every QR row must be the same width"
-        );
-        assert!(
-            !rendered.contains(&link),
-            "the QR must encode the link, not print it"
-        );
-    }
-
-    // Criterion: the QR encodes *that* URL — the render is a function of the
-    // link and nothing else. Without a decoder here, the property is pinned the
-    // way it can break: two links must not render the same block, and one link
-    // must always render the same one.
-    #[test]
-    fn test_pairing_qr_encodes_the_link_it_is_given() {
-        let link =
-            blue2th_proto::pair_deep_link("http://192.168.1.107:4000", "blue2th-PC", "K7M2QX");
-        let other =
-            blue2th_proto::pair_deep_link("http://192.168.1.107:4000", "blue2th-PC", "AAAAAA");
-        assert_eq!(
-            pairing_qr(&link),
-            pairing_qr(&link),
-            "the same link must always render the same QR"
-        );
-        assert_ne!(
-            pairing_qr(&link),
-            pairing_qr(&other),
-            "a different pairing code must produce a different QR, or it encodes something else"
-        );
-    }
-
-    // Criterion: the QR carries the address the phone must call, so a backend
-    // bound to every interface advertises its LAN address instead of `0.0.0.0`.
-    #[test]
-    fn test_advertised_url_replaces_the_wildcard_with_the_lan_address() {
-        let lan = Some(std::net::Ipv4Addr::new(192, 168, 1, 107));
-        assert_eq!(
-            advertised_url_from(DEFAULT_BIND, lan),
-            "http://192.168.1.107:4000"
-        );
-        assert_eq!(
-            advertised_url_from("[::]:4000", lan),
-            "http://192.168.1.107:4000"
-        );
-    }
-
-    // Criterion: an address the operator chose is advertised as-is — resolving
-    // it again could hand out an interface they deliberately avoided.
-    #[test]
-    fn test_advertised_url_keeps_an_explicit_bind_address() {
-        assert_eq!(
-            advertised_url_from(
-                "10.1.2.3:4321",
-                Some(std::net::Ipv4Addr::new(192, 168, 1, 107))
-            ),
-            "http://10.1.2.3:4321"
-        );
-    }
-
-    // Criterion (non-nominal): with no LAN address to substitute, the wildcard
-    // is advertised as-is rather than crashing the banner — the printed code is
-    // the transport that still works.
-    #[test]
-    fn test_advertised_url_without_a_lan_address_keeps_the_bind_address() {
-        assert_eq!(
-            advertised_url_from(DEFAULT_BIND, None),
-            "http://0.0.0.0:4000"
-        );
-        assert_eq!(
-            advertised_url_from("no-port-here", None),
-            "http://no-port-here"
-        );
-    }
-
-    // Criterion (phase 6.6): the advertised record is built from the bound
-    // address via `advertised_url_from`, so the wildcard-bind case resolves to
-    // the LAN address, not `0.0.0.0` — a record no phone could ever call.
-    #[test]
-    fn test_advertised_service_resolves_the_wildcard_bind_to_the_lan_address() {
-        let lan = Some(std::net::Ipv4Addr::new(192, 168, 1, 107));
-        let record = advertised_service_from(DEFAULT_BIND, lan, "backend-id-42", "blue2th-PC");
-        assert_eq!(record.url, "http://192.168.1.107:4000");
-        assert_eq!(
-            record.url,
-            advertised_url_from(DEFAULT_BIND, lan),
-            "the mDNS record and the pairing QR must advertise the same address"
-        );
-    }
-
-    // Criterion (phase 6.6): the record carries the very host and port
-    // `ServiceInfo` needs, so publishing never parses them back out of the URL
-    // it just assembled — and they agree with that URL.
-    #[test]
-    fn test_advertised_service_carries_the_host_and_port_it_announces() {
-        let lan = Some(std::net::Ipv4Addr::new(192, 168, 1, 107));
-        let record = advertised_service_from(DEFAULT_BIND, lan, "backend-id-42", "blue2th-PC");
-        assert_eq!(
-            record.endpoint,
-            Some(("192.168.1.107".to_string(), 4000)),
-            "a wildcard bind announces the detected LAN host, not 0.0.0.0"
-        );
-        let (host, port) = record.endpoint.clone().expect("just asserted");
-        assert_eq!(record.url, format!("http://{host}:{port}"));
-
-        let explicit = advertised_service_from("10.1.2.3:4321", lan, "backend-id-42", "Salon");
-        assert_eq!(
-            explicit.endpoint,
-            Some(("10.1.2.3".to_string(), 4321)),
-            "an explicit bind address is announced as-is"
-        );
-    }
-
-    // Criterion (non-nominal, phase 6.6): a bind address with no port — or one
-    // that is not a number — leaves nothing an mDNS record could announce, so
-    // the endpoint is absent and `advertise` declines instead of guessing.
-    #[test]
-    fn test_advertised_service_without_a_usable_port_has_no_endpoint() {
-        for bind in ["no-port-here", "0.0.0.0:not-a-port"] {
-            let record = advertised_service_from(bind, None, "backend-id-42", "blue2th-PC");
-            assert_eq!(record.endpoint, None, "{bind} carries no port to announce");
-            assert_eq!(
-                record.url,
-                format!("http://{bind}"),
-                "{bind} is still shown verbatim in the banner"
-            );
-        }
-    }
-
-    // Criterion (phase 6.6): the record carries `id=<stable id>` and
-    // `name=<backend name>` under the TXT keys declared once in proto.
-    #[test]
-    fn test_advertised_service_carries_the_id_and_the_name_txt_records() {
-        let record = advertised_service_from(
-            "10.1.2.3:4321",
-            Some(std::net::Ipv4Addr::new(192, 168, 1, 107)),
-            "backend-id-42",
-            "Salon",
-        );
-        assert_eq!(
-            record.url, "http://10.1.2.3:4321",
-            "an explicit bind address is advertised as-is"
-        );
-        assert!(
-            record.txt.contains(&(
-                blue2th_proto::TXT_KEY_ID.to_string(),
-                "backend-id-42".to_string()
-            )),
-            "the id must be published, or the app cannot repair an address: {:?}",
-            record.txt
-        );
-        assert!(
-            record
-                .txt
-                .contains(&(blue2th_proto::TXT_KEY_NAME.to_string(), "Salon".to_string())),
-            "the configured name must be published: {:?}",
-            record.txt
-        );
-    }
-
-    // Criterion (phase 6.6): the published record round-trips through the shared
-    // proto helper — what the server announces is what the app reads back.
-    #[test]
-    fn test_advertised_service_round_trips_through_discovered_from_txt() {
-        let lan = Some(std::net::Ipv4Addr::new(192, 168, 1, 107));
-        let record = advertised_service_from(DEFAULT_BIND, lan, "backend-id-42", "Salon");
-        let txt: Vec<(&str, &str)> = record
-            .txt
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        assert_eq!(
-            blue2th_proto::discovered_from_txt(&record.url, &txt),
-            blue2th_proto::DiscoveredBackend {
-                id: Some("backend-id-42".to_string()),
-                name: "Salon".to_string(),
-                url: "http://192.168.1.107:4000".to_string(),
-            }
-        );
-    }
-
-    // Criterion: the startup banner shows the code as text *and* the deep link
-    // as a QR, so typing six characters and scanning are the same mechanism.
-    #[test]
-    fn test_pairing_banner_shows_the_code_and_the_qr() {
-        let banner = pairing_banner("http://192.168.1.107:4000", "blue2th-PC", "K7M2QX");
-        assert!(
-            banner.contains("K7M2QX"),
-            "the operator must be able to read the code, got {banner}"
-        );
-        assert!(
-            banner.lines().count() >= 21,
-            "the banner must carry the QR block, got {banner}"
-        );
-    }
-
-    // Criterion (security): the QR carries the **code**, never the token — the
-    // link travels through Android's intent system, which another app declaring
-    // the `blue2th` scheme could listen to.
-    #[test]
-    fn test_pairing_banner_never_prints_the_api_token() {
-        let mut store = AuthStore::with_token("super-secret-api-token");
-        let code = store.arm_pairing(std::time::SystemTime::now());
-        let banner = pairing_banner("http://192.168.1.107:4000", "blue2th-PC", &code);
-        assert!(
-            !banner.contains(store.token()),
-            "the banner must never show the API token"
-        );
-    }
-
-    // ---- #67: the claim's lifecycle, end to end ----
-    //
-    // The pure decisions in `targets.rs` are pinned there; what these cover is
-    // the wiring around them, which mutation testing found unpinned: making
-    // `pause_sources_until_restored` a no-op, storing the claim unconditionally
-    // instead of asking `may_claim_pause`, making `resume_sources_after_restore`
-    // a no-op, and dropping `forget_backend_pause` from a transport handler all
-    // left the suite green.
-
-    // Criterion: the backend may claim the pause only when it actually silenced
-    // a source that was playing — with a stopped engine and no `librespot`,
-    // nothing is silenced, so nothing is claimed. This is the row that undid a
-    // user's pause in manual testing: the loss path used to re-claim a pause it
-    // had not performed, and a returning speaker then resumed music the user had
-    // stopped.
-    #[tokio::test]
-    async fn test_pausing_after_the_last_loss_claims_nothing_when_nothing_played() {
-        let state = test_state();
-        // Name what "nothing playing" is worth here, so the assertion below
-        // cannot pass because the fixture happened to be in some other state.
-        assert_eq!(
-            state.engine.lock().await.poll_state().status,
-            PlaybackStatus::Stopped,
-            "the fixture must start with a stopped engine"
-        );
-        assert_eq!(
-            state.spotify.lock().await.poll_liveness().status,
-            SpotifyStatus::Stopped,
-            "the fixture must start with no librespot subprocess"
-        );
-
-        pause_sources_until_restored(&state).await;
-
-        assert!(
-            !state.backend_paused_sources.load(Ordering::SeqCst),
-            "neither source was silenced: a restoration must resume nothing"
-        );
-    }
-
-    // Criterion: losing the last speaker pauses the sources, and the engine half
-    // of the claim comes from the status on either side of `AudioEngine::pause`
-    // — a playing engine really stops, and that is worth claiming.
-    #[tokio::test]
-    async fn test_pausing_after_the_last_loss_pauses_a_playing_engine_and_claims_it() {
-        let state = test_state();
-        let started = state.engine.lock().await.play().expect("engine plays");
-        assert_eq!(
-            started.status,
-            PlaybackStatus::Playing,
-            "the engine must really be playing before the loss path runs"
-        );
-
-        pause_sources_until_restored(&state).await;
-
-        assert_eq!(
-            state.engine.lock().await.poll_state().status,
-            PlaybackStatus::Paused,
-            "the last speaker went: the engine must be paused, not left running"
-        );
-        assert!(
-            state.backend_paused_sources.load(Ordering::SeqCst),
-            "the backend silenced a playing engine, so it may claim the pause"
-        );
-    }
-
-    // Criterion: a restoration resumes the sources the backend paused, and spends
-    // the claim — so a second restoration, which paused nothing, resumes nothing.
-    #[tokio::test]
-    async fn test_resuming_after_a_restore_plays_the_engine_and_spends_the_claim() {
-        let state = test_state();
-        state.engine.lock().await.play().expect("engine plays");
-        pause_sources_until_restored(&state).await;
-        assert!(
-            state.backend_paused_sources.load(Ordering::SeqCst),
-            "the claim must be set before a restoration can spend it"
-        );
-
-        resume_sources_after_restore(&state).await;
-
-        assert_eq!(
-            state.engine.lock().await.poll_state().status,
-            PlaybackStatus::Playing,
-            "the speaker came back: the engine the backend paused must play again"
-        );
-        assert!(
-            !state.backend_paused_sources.load(Ordering::SeqCst),
-            "the claim is spent: a later restoration must resume nothing on its own"
-        );
-    }
-
-    // Criterion: a restoration never resumes an engine the backend did not pause
-    // — `resume_sources_after_restore` only ever un-pauses, it does not start the
-    // tone from scratch.
-    #[tokio::test]
-    async fn test_resuming_after_a_restore_never_starts_a_stopped_engine() {
-        let state = test_state();
-        assert_eq!(
-            state.engine.lock().await.poll_state().status,
-            PlaybackStatus::Stopped,
-            "the fixture must start with a stopped engine"
-        );
-
-        resume_sources_after_restore(&state).await;
-
-        assert_eq!(
-            state.engine.lock().await.poll_state().status,
-            PlaybackStatus::Stopped,
-            "nothing was paused: a restoration must not start the tone from scratch"
-        );
-    }
-
-    /// An output whose tone ends on its own **after** the first `is_finished`
-    /// question, which is what makes the reconcile inside `AudioEngine::pause`
-    /// disagree with the one just before it.
-    ///
-    /// `NullOutput` never finishes, so with it the two reconciles always agree
-    /// and `before != after.status` cannot be told apart from the rule it stands
-    /// for. This is the output that tells them apart.
-    #[derive(Default)]
-    struct FinishesOnTheSecondPoll {
-        polls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl audio::AudioOutput for FinishesOnTheSecondPoll {
-        fn start(&mut self, _tone: &'static [u8]) -> Result<(), AudioError> {
-            Ok(())
-        }
-        fn resume(&mut self) -> Result<(), AudioError> {
-            Ok(())
-        }
-        fn pause(&mut self) -> Result<(), AudioError> {
-            Ok(())
-        }
-        fn stop(&mut self) -> Result<(), AudioError> {
-            Ok(())
-        }
-        fn is_finished(&self) -> bool {
-            self.polls.fetch_add(1, Ordering::SeqCst) > 0
-        }
-    }
-
-    // Criterion: the backend may claim the pause only when it actually silenced
-    // a source that was playing — a tone that reached its own end between the
-    // two reconciles silenced itself, and claiming it would make a returning
-    // speaker resume Spotify behind the user's back. The status *moves* here
-    // (Playing → Stopped), so a rule written as "the status changed" claims it;
-    // only the rule naming the transition `pause` can perform does not.
-    #[tokio::test]
-    async fn test_a_tone_that_ended_on_its_own_is_not_a_pause_the_backend_may_claim() {
-        let state = test_state_with_engine(AudioEngine::with_output(
-            Box::<FinishesOnTheSecondPoll>::default(),
-        ));
-        let started = state.engine.lock().await.play().expect("engine plays");
-        assert_eq!(
-            started.status,
-            PlaybackStatus::Playing,
-            "the engine must really be playing before the loss path runs"
-        );
-
-        pause_sources_until_restored(&state).await;
-
-        assert_eq!(
-            state.engine.lock().await.poll_state().status,
-            PlaybackStatus::Stopped,
-            "the tone ended on its own: the engine is stopped, not paused"
-        );
-        assert!(
-            !state.backend_paused_sources.load(Ordering::SeqCst),
-            "nothing was silenced by the backend: a restoration must resume nothing"
-        );
-    }
-
-    // Criterion: an explicit transport command from the app clears the backend's
-    // claim, so a pause the user asked for is never undone by a speaker coming
-    // back. `POST /pause` is the command that caused the regression.
-    #[tokio::test]
-    async fn test_an_explicit_pause_forgets_the_backend_claim() {
-        let state = test_state();
-        state.backend_paused_sources.store(true, Ordering::SeqCst);
-
-        // Cloned because the handler takes its state by value, as Axum hands
-        // it over; the `Arc`s inside are what the assertion below reads back.
-        let response = pause(State(state.clone())).await;
-        assert!(
-            response.is_ok(),
-            "pausing a stopped engine is a no-op, not an error"
-        );
-
-        assert!(
-            !state.backend_paused_sources.load(Ordering::SeqCst),
-            "the playback state is the user's now: a restoration must not undo it"
-        );
-    }
-
-    // Criterion: the same holds for `POST /stop`.
-    #[tokio::test]
-    async fn test_an_explicit_stop_forgets_the_backend_claim() {
-        let state = test_state();
-        state.backend_paused_sources.store(true, Ordering::SeqCst);
-
-        let response = stop(State(state.clone())).await;
-        assert!(
-            response.is_ok(),
-            "stopping a stopped engine is a no-op, not an error"
-        );
-
-        assert!(!state.backend_paused_sources.load(Ordering::SeqCst));
-    }
-
-    // Criterion: and for a Spotify transport command — including one that fails.
-    // The claim is dropped *before* the call, because what makes the state the
-    // user's is that they asked, not that Spotify obliged: a 409 from a
-    // Disconnected driver must still leave the pause theirs.
-    #[tokio::test]
-    async fn test_a_failed_spotify_transport_still_forgets_the_backend_claim() {
-        let state = test_state();
-        state.backend_paused_sources.store(true, Ordering::SeqCst);
-
-        let response = spotify_transport(&state, Transport::Pause).await;
-        assert!(
-            response.is_err(),
-            "the fixture is Disconnected, so the transport call must be rejected"
-        );
-
-        assert!(
-            !state.backend_paused_sources.load(Ordering::SeqCst),
-            "the user asked for this: the claim goes whether or not Spotify answered"
-        );
-    }
-}
+#[cfg(test)]
+mod pairing_tests;

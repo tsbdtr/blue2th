@@ -37,8 +37,8 @@ pub enum PairingMethod {
     Qr,
 }
 
-/// A backend the user configured: the name the app is the source of truth for,
-/// and the address every call goes to.
+/// A backend the user configured: its name and settings, synced with the
+/// backend (#160), and the address every call goes to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendEntry {
     /// Display name, pushed to the backend as its Spotify Connect device name.
@@ -71,6 +71,20 @@ pub struct BackendEntry {
     /// entry, which keeps matching on its URL until an id is adopted.
     #[serde(default)]
     pub id: Option<String>,
+    /// Whether this entry holds a config change — its name or a playback toggle
+    /// — the backend has not acknowledged yet (#160). A client pushes only such
+    /// a change and otherwise reads the backend's config, so a stale copy never
+    /// overwrites what another client set. `serde(default)`: an entry stored
+    /// before #160 holds nothing unsent, and reads on its first sync.
+    #[serde(default)]
+    pub config_pending: bool,
+    /// The SHA-256 of the backend's public key (its SPKI), as 64 lower-case hex
+    /// characters, set at pairing (#196). Every TLS handshake with that backend
+    /// must present this key. `serde(default)`: an entry stored before #196
+    /// loads with no pin; see [`entry_paired`] for what that entry reads as on
+    /// each target and build.
+    #[serde(default)]
+    pub pin: Option<String>,
 }
 
 /// The default for [`BackendEntry::restore_during_playback`]: on, so a speaker
@@ -181,6 +195,9 @@ pub enum BackendHealth {
     Unpaired,
     /// Reachable and paired — the only fully working state.
     Ready,
+    /// The backend's handshake presented a key other than the one pinned at
+    /// pairing (#196): pair it again.
+    IdentityChanged,
 }
 
 /// Classify the active backend for the status dot. Pure.
@@ -191,8 +208,14 @@ pub fn backend_health(
     online: bool,
     paired: bool,
     mismatch: Option<ProtocolMismatch>,
+    identity_changed: bool,
 ) -> BackendHealth {
-    // Ranked `Offline` > `Incompatible` > `Unpaired` > `Ready`: an unreachable
+    // An identity change outranks everything: it is only known from a handshake
+    // that happened, and nothing else was compared over a refused key (#196).
+    if identity_changed {
+        return BackendHealth::IdentityChanged;
+    }
+    // Then `Offline` > `Incompatible` > `Unpaired` > `Ready`: an unreachable
     // backend announced no range, so nothing was compared; and a token is
     // useless while the two ends cannot talk.
     match (online, mismatch, paired) {
@@ -218,6 +241,9 @@ pub enum DeviceListNotice {
     /// The backend answers but holds no token: every route but `/health` 401s
     /// until the user pairs it.
     Unpaired,
+    /// The backend presented another key than the pinned one (#196): the
+    /// user pairs it again.
+    IdentityChanged,
 }
 
 /// The notice the device list must carry permanently, if any. Pure.
@@ -234,6 +260,7 @@ pub fn device_list_notice(health: BackendHealth) -> Option<DeviceListNotice> {
     match health {
         BackendHealth::Incompatible(mismatch) => Some(DeviceListNotice::Incompatible(mismatch)),
         BackendHealth::Unpaired => Some(DeviceListNotice::Unpaired),
+        BackendHealth::IdentityChanged => Some(DeviceListNotice::IdentityChanged),
         BackendHealth::Offline | BackendHealth::Ready => None,
     }
 }
@@ -252,9 +279,105 @@ pub fn device_list_notice(health: BackendHealth) -> Option<DeviceListNotice> {
 /// with a "not paired" toast for a request that never had a chance (#37).
 pub fn backend_actionable(health: BackendHealth) -> bool {
     match health {
-        BackendHealth::Offline | BackendHealth::Incompatible(_) | BackendHealth::Unpaired => false,
+        BackendHealth::Offline
+        | BackendHealth::Incompatible(_)
+        | BackendHealth::Unpaired
+        | BackendHealth::IdentityChanged => false,
         BackendHealth::Ready => true,
     }
+}
+
+/// Whether `entry` is paired, on this kind of client and build (#196). Pure.
+///
+/// - native release: a valid pin, a token and an `https://` URL;
+/// - native debug: the same, or an `http://` URL with a token (a backend run
+///   with `BLUE2TH_PLAIN_HTTP`);
+/// - browser: a token.
+pub fn entry_paired(entry: &BackendEntry, kind: ClientKind, debug: bool) -> bool {
+    if entry.token.is_none() {
+        return false;
+    }
+    match kind {
+        ClientKind::Browser => true,
+        ClientKind::Phone => {
+            let pinned = entry.pin.as_deref().is_some_and(is_stored_pin);
+            match url_scheme(&entry.url) {
+                Some(scheme) if scheme.eq_ignore_ascii_case("https") => pinned,
+                Some(scheme) if scheme.eq_ignore_ascii_case("http") => debug,
+                _ => false,
+            }
+        },
+    }
+}
+
+/// Whether `stored` is a pin as the app stores it: exactly 64 lower-case hex
+/// characters (#196). Anything else — empty, another length, upper case — names
+/// no pin. Pure.
+pub(crate) fn is_stored_pin(stored: &str) -> bool {
+    stored.len() == 64
+        && stored
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The scheme of `url`, before its `://`, or `None` when it has none. Pure.
+fn url_scheme(url: &str) -> Option<&str> {
+    url.split_once("://").map(|(scheme, _)| scheme)
+}
+
+/// A typed backend address, given a scheme for this build (#196), then
+/// normalised by [`normalise_url`]. Pure.
+///
+/// No scheme becomes `https://`; `http://` becomes `https://` in a release
+/// build and is kept in a debug one; `https://` is kept. The scheme is
+/// matched whatever its case.
+pub fn typed_backend_url(raw: &str, debug: bool) -> Result<String, SettingsError> {
+    let trimmed = raw.trim();
+    let with_scheme = match trimmed.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            let scheme = if scheme == "http" && !debug {
+                "https".to_string()
+            } else {
+                scheme
+            };
+            format!("{scheme}://{rest}")
+        },
+        None => format!("https://{trimmed}"),
+    };
+    normalise_url(&with_scheme)
+}
+
+/// The address a client contacts for `raw`, as typed or stored (#196). Pure.
+///
+/// The phone gives it the scheme of the build, through [`typed_backend_url`].
+/// The browser keeps it as [`normalise_url`] does: its page reaches the backend
+/// wherever the page itself came from, and its own `fetch` does the TLS.
+pub fn contacted_url(raw: &str, kind: ClientKind, debug: bool) -> Result<String, SettingsError> {
+    match kind {
+        ClientKind::Browser => normalise_url(raw),
+        ClientKind::Phone => typed_backend_url(raw, debug),
+    }
+}
+
+/// Whether the now-playing feed, parked on an identity change while `refused`
+/// was the settings, may resume now that they are `current` (#196): the
+/// active entry's pin changed, its address changed, or another entry became
+/// active. Pure.
+pub fn identity_park_lifted(refused: &AppSettings, current: &AppSettings) -> bool {
+    // The token is left out on purpose: a new token over the same refused key
+    // would only retry the handshake that was refused.
+    // Owned copies of the address and the pin: the two snapshots are compared
+    // whole, out of either borrow.
+    let identity = |settings: &AppSettings| {
+        (
+            settings.active,
+            settings
+                .active_backend()
+                .map(|b| (b.url.clone(), b.pin.clone())),
+        )
+    };
+    identity(refused) != identity(current)
 }
 
 /// How many consecutive failed `/health` probes declare the backend **gone**.
@@ -394,6 +517,12 @@ pub fn normalise_url(raw: &str) -> Result<String, SettingsError> {
     Ok(format!("{scheme}://{host}"))
 }
 
+/// `url` without its scheme: the host, port and path a backend answers at.
+/// Pure.
+fn without_scheme(url: &str) -> &str {
+    url.split_once("://").map_or(url, |(_, rest)| rest)
+}
+
 impl AppSettings {
     /// Add a backend. The name goes through the shared proto validator and must
     /// not collide with an existing one; the URL is normalised.
@@ -417,6 +546,10 @@ impl AppSettings {
             // Typing an address says nothing about which machine answers it; the
             // id is adopted the first time that backend is discovered or paired.
             id: None,
+            // The typed name is the one the backend has to learn (#160).
+            config_pending: true,
+            // No key is known until the first pairing handshake (#196).
+            pin: None,
         });
         Ok(())
     }
@@ -501,6 +634,10 @@ impl AppSettings {
         // Clone: the DTO is borrowed from the discovery list, which outlives this
         // call and may still be redrawn, while the entry needs its own copy.
         self.set_backend_id(index, found.id.clone())?;
+        // The name is the one the backend announced: nothing to tell it (#160).
+        if let Some(entry) = self.backends.get_mut(index) {
+            entry.config_pending = false;
+        }
         Ok(index)
     }
 
@@ -514,12 +651,19 @@ impl AppSettings {
         self.discovery_adds_backends = enabled;
     }
 
-    /// Store the API token obtained by pairing with the backend at `index`.
-    pub fn set_token(&mut self, index: usize, token: Option<String>) -> Result<(), SettingsError> {
+    /// Store the API token obtained by pairing with the backend at `index`,
+    /// and the pin of the key that pairing met (#196).
+    pub fn set_token(
+        &mut self,
+        index: usize,
+        token: Option<String>,
+        pin: Option<String>,
+    ) -> Result<(), SettingsError> {
         let Some(entry) = self.backends.get_mut(index) else {
             return Err(SettingsError::UnknownBackend);
         };
         entry.token = token;
+        entry.pin = pin;
         Ok(())
     }
 
@@ -547,13 +691,23 @@ impl AppSettings {
         &mut self,
         link: &PairLink,
         token: &str,
+        pin: Option<&str>,
     ) -> Result<usize, SettingsError> {
         let url = normalise_url(&link.url)?;
-        if let Some(index) = self.backends.iter().position(|b| b.url == url) {
-            // Known address: only the token moves. The local name is kept — the
-            // user may have renamed this backend deliberately, and a QR must not
-            // undo that.
-            self.set_token(index, Some(token.to_string()))?;
+        // The same address first; then the same host and port under another
+        // scheme — an entry stored as `http://` before the backend spoke TLS
+        // (#196). Neither the link nor `/pair` carries an id to match on.
+        let known = self.backends.iter().position(|b| b.url == url).or_else(|| {
+            self.backends
+                .iter()
+                .position(|b| without_scheme(&b.url) == without_scheme(&url))
+        });
+        if let Some(index) = known {
+            // Known machine: the address, the token and the pin move. The local
+            // name is kept — the user may have renamed this backend
+            // deliberately, and a QR must not undo that.
+            self.set_url(index, &url)?;
+            self.set_token(index, Some(token.to_string()), pin.map(str::to_string))?;
             self.activate(index)?;
             return Ok(index);
         }
@@ -566,7 +720,11 @@ impl AppSettings {
             .ok_or(SettingsError::Name(NameError::Empty))?;
         self.add(name, &url)?;
         let index = self.backends.len().saturating_sub(1);
-        self.set_token(index, Some(token.to_string()))?;
+        // The link's name is the backend's own: nothing to tell it (#160).
+        if let Some(entry) = self.backends.get_mut(index) {
+            entry.config_pending = false;
+        }
+        self.set_token(index, Some(token.to_string()), pin.map(str::to_string))?;
         // The method is chosen when a backend is added, and this one was added by
         // scanning: offering the QR again is what re-pairing it will most likely
         // mean. Only on creation — for a known entry the user's own choice wins,
@@ -582,9 +740,15 @@ impl AppSettings {
         self.active_backend().and_then(|b| b.token.clone())
     }
 
+    /// The active backend's stored pin (#196), or `None` when nothing is active
+    /// or the active backend holds none.
+    pub fn active_pin(&self) -> Option<String> {
+        self.active_backend().and_then(|b| b.pin.clone())
+    }
+
     /// Toggle the restore-during-playback setting of the backend at `index`.
-    /// The app is the source of truth for it, exactly as for the name, and
-    /// pushes it over `POST /config`.
+    /// The change waits as pending until the backend acknowledges it over
+    /// `POST /config` (#160).
     pub fn set_restore_during_playback(
         &mut self,
         index: usize,
@@ -594,18 +758,48 @@ impl AppSettings {
             return Err(SettingsError::UnknownBackend);
         };
         entry.restore_during_playback = enabled;
+        entry.config_pending = true;
         Ok(())
     }
 
-    /// Toggle the auto-reconnect setting of the backend at `index`. The app is
-    /// the source of truth for it, exactly as for the name, and pushes it over
-    /// `POST /config`.
+    /// Toggle the auto-reconnect setting of the backend at `index`. The change
+    /// waits as pending until the backend acknowledges it over `POST /config`
+    /// (#160).
     pub fn set_auto_reconnect(&mut self, index: usize, enabled: bool) -> Result<(), SettingsError> {
         let Some(entry) = self.backends.get_mut(index) else {
             return Err(SettingsError::UnknownBackend);
         };
         entry.auto_reconnect = enabled;
+        entry.config_pending = true;
         Ok(())
+    }
+
+    /// Rename the backend at `index` (#160: the browser's name field). The name
+    /// goes through the shared proto validator, and the change waits as
+    /// pending until the backend acknowledges it.
+    pub fn set_name(&mut self, index: usize, name: &str) -> Result<(), SettingsError> {
+        let name = blue2th_proto::validate_backend_name(name).map_err(SettingsError::Name)?;
+        let Some(entry) = self.backends.get_mut(index) else {
+            return Err(SettingsError::UnknownBackend);
+        };
+        entry.name = name;
+        entry.config_pending = true;
+        Ok(())
+    }
+
+    /// Record that the backend at `url` acknowledged `pushed` (#160): its
+    /// entry is no longer pending — unless it changed again meanwhile, in which
+    /// case the newer change still has to go out.
+    pub fn confirm_config_push(&mut self, url: &str, pushed: &blue2th_proto::ConfigRequest) {
+        let Some(entry) = self.backends.iter_mut().find(|b| b.url == url) else {
+            return;
+        };
+        if entry.name == pushed.name
+            && entry.restore_during_playback == pushed.restore_during_playback
+            && entry.auto_reconnect == pushed.auto_reconnect
+        {
+            entry.config_pending = false;
+        }
     }
 
     /// Remove the backend at `index`. Removing the active one leaves no active
@@ -680,13 +874,152 @@ pub fn save_blob(settings: &AppSettings) -> String {
     serde_json::to_string(settings).unwrap_or_default()
 }
 
+/// Which client this build is (#160): the Android app, or the page served to a
+/// browser. Passed to the pure policies below so the host tests can check both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientKind {
+    /// The Android app: settings in `SharedPreferences`, a list of backends.
+    Phone,
+    /// The browser build: settings in `localStorage`, one backend — the origin.
+    Browser,
+}
+
+/// The client this build is: [`ClientKind::Browser`] on `wasm32`,
+/// [`ClientKind::Phone`] everywhere else.
+#[cfg(target_arch = "wasm32")]
+pub const CLIENT_KIND: ClientKind = ClientKind::Browser;
+/// The client this build is: [`ClientKind::Browser`] on `wasm32`,
+/// [`ClientKind::Phone`] everywhere else.
+#[cfg(not(target_arch = "wasm32"))]
+pub const CLIENT_KIND: ClientKind = ClientKind::Phone;
+
+/// What a client does with its active backend's configuration when it syncs
+/// (#160): see [`config_sync`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSync {
+    /// Push the entry's unsent change (`POST /config`).
+    Push,
+    /// Read the backend's config (`GET /config`) and adopt it.
+    Read,
+}
+
+/// The config sync a client runs for its active backend (#160), the same rule
+/// on the phone and in the browser: push a change the backend has not
+/// acknowledged, and otherwise read the backend's config. Pure.
+pub fn config_sync(settings: &AppSettings) -> ConfigSync {
+    match settings.active_backend() {
+        Some(entry) if entry.config_pending => ConfigSync::Push,
+        _ => ConfigSync::Read,
+    }
+}
+
+/// The page the app opens on (#160).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartPage {
+    /// `/`: devices, transport, now playing.
+    Home,
+    /// `/settings`: where a browser pairs.
+    Settings,
+}
+
+/// The page a client opens on, given whether its active backend holds a
+/// token. Pure.
+pub fn start_page(kind: ClientKind, paired: bool) -> StartPage {
+    match (kind, paired) {
+        // The settings page is where a browser pairs: everything else would
+        // only show "not paired".
+        (ClientKind::Browser, false) => StartPage::Settings,
+        _ => StartPage::Home,
+    }
+}
+
+/// The browser's settings (#160): exactly one backend, at the page `origin`,
+/// active, keeping the stored entry's token, name and toggles. An empty origin,
+/// or the literal `"null"` a `file://` page reports, yields no backend at all.
+/// Pure.
+pub fn browser_settings(stored: AppSettings, origin: &str) -> AppSettings {
+    // An empty origin would be a backend at an empty URL, which every call
+    // would then try to reach: no backend at all instead.
+    if origin.is_empty() || origin == "null" {
+        return AppSettings {
+            backends: Vec::new(),
+            active: None,
+            ..stored
+        };
+    }
+    let entry = stored
+        .active
+        .and_then(|i| stored.backends.get(i))
+        // Owned copy: the reduced settings own their single entry, while the
+        // stored list is dropped with every other entry.
+        .map(|kept| BackendEntry {
+            url: origin.to_string(),
+            ..kept.clone()
+        })
+        .unwrap_or_else(|| BackendEntry {
+            name: blue2th_proto::DEFAULT_BACKEND_NAME.to_string(),
+            url: origin.to_string(),
+            restore_during_playback: restore_during_playback_default(),
+            auto_reconnect: auto_reconnect_default(),
+            token: None,
+            pairing: PairingMethod::Code,
+            id: None,
+            config_pending: false,
+            pin: None,
+        });
+    AppSettings {
+        backends: vec![entry],
+        active: Some(0),
+        ..stored
+    }
+}
+
+/// Adopt the backend's configuration into the active entry (#160): its name
+/// and both playback toggles. The token, the URL and every other entry are left
+/// alone, `spotify_volume_lock` is not kept, and an entry holding an unsent
+/// change is not touched at all. Pure.
+pub fn adopt_config(settings: &mut AppSettings, config: &blue2th_proto::ServerConfig) {
+    let Some(entry) = settings
+        .active
+        .and_then(|index| settings.backends.get_mut(index))
+    else {
+        return;
+    };
+    // An unsent change is the user's latest action: a read must never drop it.
+    if entry.config_pending {
+        return;
+    }
+    // Owned copy: the entry keeps its own name beyond the response.
+    entry.name = config.name.clone();
+    entry.restore_during_playback = config.restore_during_playback;
+    entry.auto_reconnect = config.auto_reconnect;
+}
+
+/// The settings to keep once a config sync started from `before` came back
+/// with `synced`, while the app now holds `current` (#160). Pure.
+///
+/// An edit made while the sync was out — a toggle, a rename — is newer than
+/// the sync's answer: `current` is kept, and the edit's own sync pushes it.
+/// Otherwise the sync's answer is kept. A dropped read is simply read again at
+/// the next sync, and a dropped confirmation leaves its change pending, so it
+/// goes out once more; keeping a stale answer instead would undo the edit, and
+/// a read landing over a pending change would drop it outright.
+pub fn settle_sync(before: &AppSettings, synced: AppSettings, current: AppSettings) -> AppSettings {
+    if current == *before {
+        synced
+    } else {
+        current
+    }
+}
+
 /// The settings currently in memory, backing the runtime backend lookup.
 pub fn current() -> AppSettings {
     // Owned copy: the lock must never be held across an await in the HTTP paths.
     cache().read().map(|s| s.clone()).unwrap_or_default()
 }
 
-/// Replace the in-memory settings and persist them (Android storage seam).
+/// Replace the in-memory settings and persist them (`SharedPreferences` on
+/// Android, `localStorage` in the browser).
 pub fn set_current(settings: AppSettings) {
     write_stored(&save_blob(&settings));
     if let Ok(mut guard) = cache().write() {
@@ -694,12 +1027,57 @@ pub fn set_current(settings: AppSettings) {
     }
 }
 
-/// The process-wide settings cache, seeded on first use from the phone's storage
-/// (there is nothing to read off Android, so it starts empty there).
+/// The process-wide settings cache, seeded on first use from the app's storage
+/// (there is none on a host build, so it starts empty there).
 static CACHE: std::sync::OnceLock<std::sync::RwLock<AppSettings>> = std::sync::OnceLock::new();
 
 fn cache() -> &'static std::sync::RwLock<AppSettings> {
-    CACHE.get_or_init(|| std::sync::RwLock::new(load(read_stored().as_deref())))
+    CACHE.get_or_init(|| std::sync::RwLock::new(initial_settings()))
+}
+
+/// The settings the app starts with: the stored blob, reduced in the browser to
+/// the one backend at the page origin.
+fn initial_settings() -> AppSettings {
+    let stored = load(read_stored().as_deref());
+    #[cfg(target_arch = "wasm32")]
+    let stored = browser_settings(stored, &page_origin());
+    stored
+}
+
+/// The page's `location.origin`, empty when it cannot be read — which
+/// [`browser_settings`] reads as "no backend".
+#[cfg(target_arch = "wasm32")]
+fn page_origin() -> String {
+    web_sys::window()
+        .and_then(|window| window.location().origin().ok())
+        .unwrap_or_default()
+}
+
+/// Key of the serialized settings in the browser's `localStorage`.
+#[cfg(target_arch = "wasm32")]
+const STORAGE_KEY: &str = "blue2th.settings";
+
+/// The page's `localStorage`, or `None` when the browser refuses it (a private
+/// window, storage blocked): the accessor itself may throw.
+#[cfg(target_arch = "wasm32")]
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// Read the persisted blob from `localStorage`. Any failure reads as "nothing
+/// stored", which loads as empty settings rather than blocking the app.
+#[cfg(target_arch = "wasm32")]
+fn read_stored() -> Option<String> {
+    local_storage()?.get_item(STORAGE_KEY).ok().flatten()
+}
+
+/// Persist the blob to `localStorage`. A refused write (quota, storage
+/// blocked) is ignored: the in-memory cache still applies.
+#[cfg(target_arch = "wasm32")]
+fn write_stored(blob: &str) {
+    if let Some(storage) = local_storage() {
+        let _ = storage.set_item(STORAGE_KEY, blob);
+    }
 }
 
 /// Preferences file and key holding the serialized settings.
@@ -827,12 +1205,13 @@ fn write_stored(blob: &str) {
     }
 }
 
-/// No phone storage off Android: the settings live for the process only.
-#[cfg(not(target_os = "android"))]
+/// No storage off Android and the browser: the settings live for the process
+/// only.
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 fn read_stored() -> Option<String> {
     None
 }
 
-/// No phone storage off Android; the in-memory cache still applies.
-#[cfg(not(target_os = "android"))]
+/// No storage off Android and the browser; the in-memory cache still applies.
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 fn write_stored(_blob: &str) {}

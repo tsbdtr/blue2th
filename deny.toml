@@ -12,6 +12,13 @@ yanked = "deny"
 # no fix on our side, and failing every pull request until someone lists an
 # ignore is noise that teaches people to ignore the job.
 unmaintained = "workspace"
+# curve25519-dalek computes wrong scalar multiplications on its AVX-512 backend.
+# The fix is in 5.1.0, and spake2 0.4.0 (the pairing PAKE, #197) requires 4.x.
+# In 4.1.3 that backend needs a nightly compiler; CI and the releases build with
+# a pinned stable one, so the faulty code is never compiled in.
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.1.3; spake2 0.4.0 requires 4.x" },
+]
 
 [licenses]
 # blue2th is MIT OR Apache-2.0, and its binaries link every crate below; the

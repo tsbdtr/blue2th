@@ -26,9 +26,10 @@ use rand::Rng as _;
 /// only thing standing between the LAN and the API.
 pub const PAIRING_TTL: Duration = Duration::from_secs(300);
 
-/// How many failed attempts invalidate the armed code. The code is short, so an
-/// attempt cap is not a nicety — it is what makes it a secret at all.
-pub const MAX_PAIRING_ATTEMPTS: u32 = 5;
+/// How many failed attempts, counted across every armed code, invalidate them
+/// all. The code is short, so an attempt cap is not a nicety — it is what makes
+/// it a secret at all.
+pub const MAX_PAIRING_ATTEMPTS: u32 = 3;
 
 /// Number of characters in a minted pairing code (short enough to type).
 pub const PAIRING_CODE_LEN: usize = 6;
@@ -81,17 +82,15 @@ pub fn generate_token() -> String {
 const PAIRING_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
 /// A pairing code armed by the server: short, URL-safe (it rides in a deep link
-/// and is typed by hand), short-lived, one-shot and rate limited.
+/// and is typed by hand) and short-lived. [`AuthStore`] makes it one-shot and
+/// rate limited: it removes a redeemed code and counts failures across all of
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingCode {
     /// The code itself.
     code: String,
     /// When it stops being accepted.
     expires_at: SystemTime,
-    /// Failed attempts so far; [`MAX_PAIRING_ATTEMPTS`] invalidate it.
-    attempts: u32,
-    /// Whether it was already exchanged for the token (one-shot).
-    consumed: bool,
 }
 
 impl PairingCode {
@@ -114,8 +113,6 @@ impl PairingCode {
         Self {
             code: code.into(),
             expires_at,
-            attempts: 0,
-            consumed: false,
         }
     }
 
@@ -128,34 +125,15 @@ impl PairingCode {
     pub fn expires_at(&self) -> SystemTime {
         self.expires_at
     }
-
-    /// Failed attempts recorded so far.
-    pub fn attempts(&self) -> u32 {
-        self.attempts
-    }
-
-    /// Whether the code was already exchanged for the token.
-    pub fn is_consumed(&self) -> bool {
-        self.consumed
-    }
-
-    /// Mark the code as spent (one-shot).
-    pub fn consume(&mut self) {
-        self.consumed = true;
-    }
-
-    /// Record a failed attempt. The cap itself is applied by [`verify_code`].
-    pub fn register_failure(&mut self) {
-        self.attempts = self.attempts.saturating_add(1);
-    }
 }
 
 /// Whether `submitted` matches the armed code. Pure.
 ///
-/// Accepts only an exactly-matching, unexpired, unconsumed code whose attempt
-/// count is still under [`MAX_PAIRING_ATTEMPTS`]. Every refusal — no code armed,
-/// unknown code, expired code, spent code, attempt cap reached — returns the
-/// same [`PairError`], on purpose.
+/// Accepts only an exactly-matching, unexpired code. Every refusal — no code
+/// armed, unknown code, expired code — returns the same [`PairError`], on
+/// purpose. A spent code and the attempt cap never reach this check:
+/// [`AuthStore::redeem`] removes a redeemed code, and clears every code once
+/// [`MAX_PAIRING_ATTEMPTS`] failures add up.
 pub fn verify_code(
     stored: Option<&PairingCode>,
     submitted: &str,
@@ -165,11 +143,7 @@ pub fn verify_code(
     // from "unknown" would help an attacker enumerate.
     let stored = stored.ok_or(PairError::Rejected)?;
     let submitted = blue2th_proto::normalize_pairing_code(submitted);
-    if stored.is_consumed()
-        || stored.attempts() >= MAX_PAIRING_ATTEMPTS
-        || now >= stored.expires_at()
-        || !constant_time_eq(stored.code(), &submitted)
-    {
+    if now >= stored.expires_at() || !constant_time_eq(stored.code(), &submitted) {
         return Err(PairError::Rejected);
     }
     Ok(())
@@ -234,7 +208,7 @@ fn persist_token(path: &Path, token: &str) {
 
 fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::state_store::ensure_state_dir(parent)?;
     }
     let body = serde_json::to_string(&StoredToken {
         // Owned copy: the on-disk shape is serialized from its own value.
@@ -258,7 +232,7 @@ struct StoredToken {
     token: String,
 }
 
-/// The backend's API token and the pairing code currently armed, optionally
+/// The backend's API token and the pairing codes currently armed, optionally
 /// persisted.
 ///
 /// Following the `state_store` pattern, [`AuthStore::new`] and
@@ -268,8 +242,24 @@ struct StoredToken {
 pub struct AuthStore {
     /// The long-lived bearer token every guarded route requires.
     token: String,
-    /// The pairing code currently armed, if any.
-    pairing: Option<PairingCode>,
+    /// The pairing codes currently armed, unconsumed ones only (#160), in
+    /// turn: the first is the active one, the only one accepted (#197).
+    pairing: Vec<PairingCode>,
+    /// How many codes were armed, for the active code's `k/n` (#197).
+    armed_total: u32,
+    /// Clients paired since the codes were armed, on either route (#197).
+    paired: u32,
+    /// The one PAKE session `POST /pair/start` opened, if any (#197).
+    session: Option<PakeSession>,
+    /// What `POST /pair/finish` checks the app's confirmation against (#197):
+    /// the SHA-256 of the served key's SPKI, or the plain-HTTP label. `None`
+    /// until the server sets it, and every `finish` is refused meanwhile.
+    binding: Option<blue2th_proto::pake::Binding>,
+    /// The per-address limit on `POST /pair/start` (#197).
+    start_limiter: PairRateLimiter,
+    /// Failed redemptions since the codes were armed, counted once for all of
+    /// them: n codes must not multiply the attempts an attacker gets.
+    failures: u32,
     /// Where the token is persisted, or `None` to stay in memory only.
     store: Option<PathBuf>,
     /// Whether the token was minted rather than reloaded. A minted token
@@ -283,7 +273,13 @@ impl AuthStore {
     pub fn new() -> Self {
         Self {
             token: generate_token(),
-            pairing: None,
+            pairing: Vec::new(),
+            armed_total: 0,
+            paired: 0,
+            session: None,
+            binding: None,
+            start_limiter: PairRateLimiter::new(),
+            failures: 0,
             store: None,
             minted: true,
         }
@@ -294,7 +290,13 @@ impl AuthStore {
     pub fn with_token(token: impl Into<String>) -> Self {
         Self {
             token: token.into(),
-            pairing: None,
+            pairing: Vec::new(),
+            armed_total: 0,
+            paired: 0,
+            session: None,
+            binding: None,
+            start_limiter: PairRateLimiter::new(),
+            failures: 0,
             store: None,
             // Handed in, not minted: nothing was invalidated.
             minted: false,
@@ -322,7 +324,13 @@ impl AuthStore {
         });
         Self {
             token,
-            pairing: None,
+            pairing: Vec::new(),
+            armed_total: 0,
+            paired: 0,
+            session: None,
+            binding: None,
+            start_limiter: PairRateLimiter::new(),
+            failures: 0,
             store,
             minted,
         }
@@ -343,9 +351,9 @@ impl AuthStore {
         &self.token
     }
 
-    /// The pairing code currently armed, if any.
+    /// The first pairing code still armed, if any.
     pub fn armed(&self) -> Option<&PairingCode> {
-        self.pairing.as_ref()
+        self.pairing.first()
     }
 
     /// Mint a new API token, persist it and return it. Every paired client must
@@ -358,41 +366,82 @@ impl AuthStore {
         &self.token
     }
 
-    /// Arm a fresh pairing code and return it, replacing any previous one.
-    pub fn arm_pairing(&mut self, now: SystemTime) -> String {
-        let minted = PairingCode::mint(now);
-        // Owned copy: the code is handed to the operator while the store keeps
-        // its own to verify against.
-        let code = minted.code().to_string();
-        self.pairing = Some(minted);
-        code
+    /// Replace the token at start because a new TLS key was generated next to
+    /// it (#195), so that [`AuthStore::minted_a_new_token`] arms a code.
+    pub fn rotate_token(&mut self) {
+        self.rotate();
+        self.minted = true;
+    }
+
+    /// Arm `count` fresh pairing codes and return them, replacing any previous
+    /// ones. Every armed code redeems once; failed attempts are counted once
+    /// for all of them.
+    pub fn arm_pairing(&mut self, count: u32, now: SystemTime) -> Vec<String> {
+        self.arm_codes(count, || PairingCode::mint(now))
+    }
+
+    /// [`AuthStore::arm_pairing`], drawing its codes from `mint`: the seam
+    /// through which a test hands it the same code twice.
+    fn arm_codes(&mut self, count: u32, mut mint: impl FnMut() -> PairingCode) -> Vec<String> {
+        self.pairing.clear();
+        self.failures = 0;
+        self.paired = 0;
+        self.session = None;
+        while self.pairing.len() < count as usize {
+            let minted = mint();
+            // Two equal codes would be one code redeemable twice.
+            if self.pairing.iter().all(|c| c.code() != minted.code()) {
+                self.pairing.push(minted);
+            }
+        }
+        self.armed_total = count;
+        self.pairing
+            .iter()
+            // Owned copies: the codes are handed to the operator while the
+            // store keeps its own to verify against.
+            .map(|c| c.code().to_string())
+            .collect()
     }
 
     /// Exchange a submitted code for the API token.
     ///
-    /// On success the code is consumed (one-shot); on failure the attempt is
-    /// recorded, and reaching [`MAX_PAIRING_ATTEMPTS`] invalidates the armed
-    /// code. Every failure returns the same [`PairError`].
+    /// Only the active code redeems (#197); on success it is consumed
+    /// (one-shot) and the next one activates. On failure the attempt is
+    /// recorded once for all codes, and reaching [`MAX_PAIRING_ATTEMPTS`]
+    /// invalidates every armed code. Every failure returns the same
+    /// [`PairError`].
     pub fn redeem(&mut self, submitted: &str, now: SystemTime) -> Result<String, PairError> {
-        match verify_code(self.pairing.as_ref(), submitted, now) {
-            Ok(()) => {
-                if let Some(code) = self.pairing.as_mut() {
-                    // One-shot: a code that worked once must never work again.
-                    code.consume();
-                }
-                Ok(self.token.clone())
-            },
-            Err(err) => {
-                if let Some(code) = self.pairing.as_mut() {
-                    code.register_failure();
-                    // The cap is what makes a six-character secret viable at
-                    // all; past it the code is not merely refused, it is gone.
-                    if code.attempts() >= MAX_PAIRING_ATTEMPTS {
-                        self.pairing = None;
-                    }
-                }
-                Err(err)
-            },
+        if verify_code(self.pairing.first(), submitted, now).is_ok() {
+            self.consume_active(now);
+            return Ok(self.token.clone());
+        }
+        self.count_failure();
+        Err(PairError::Rejected)
+    }
+
+    /// Consume the active code — one-shot: a code that worked once must never
+    /// work again — and activate the next, its five minutes counted from `now`.
+    fn consume_active(&mut self, now: SystemTime) {
+        if !self.pairing.is_empty() {
+            self.pairing.remove(0);
+        }
+        if let Some(next) = self.pairing.first_mut() {
+            next.expires_at = now + PAIRING_TTL;
+        }
+        self.paired = self.paired.saturating_add(1);
+    }
+
+    /// Record a failed attempt against the armed codes, if any. The cap is
+    /// what makes a six-character secret viable at all; past it the codes are
+    /// not merely refused, they are gone.
+    fn count_failure(&mut self) {
+        if self.pairing.is_empty() {
+            return;
+        }
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= MAX_PAIRING_ATTEMPTS {
+            self.pairing.clear();
+            self.session = None;
         }
     }
 
@@ -408,444 +457,253 @@ impl Default for AuthStore {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// How long a PAKE session opened by `POST /pair/start` waits for its
+/// `finish` (#197).
+pub const PAKE_SESSION_TTL: Duration = Duration::from_secs(30);
 
-    /// A private, per-test store path under the system temp dir. Never the real
-    /// `~/.local/state/blue2th/`: a test run must not be able to unpair the
-    /// operator's phone.
-    fn temp_store(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("blue2th-test-auth-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir.join("auth.json")
+/// How many `POST /pair/start` one source address may send within
+/// [`PAIR_START_WINDOW`] (#197).
+pub const PAIR_START_LIMIT: usize = 5;
+
+/// The sliding window [`PAIR_START_LIMIT`] is counted over (#197).
+pub const PAIR_START_WINDOW: Duration = Duration::from_secs(10);
+
+/// What [`AuthStore::advance`] did to the code queue (#197).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueStep {
+    /// The active code is still valid, or there is no queue at all.
+    Unchanged,
+    /// The active code expired and the next one was activated.
+    Activated,
+    /// The active code expired and it was the last one.
+    Ended,
+}
+
+/// What a successful [`AuthStore::start_pake`] answers (#197).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PakeStarted {
+    /// The session `finish` must name.
+    pub session: String,
+    /// The backend's SPAKE2 message.
+    pub msg: Vec<u8>,
+}
+
+/// What a successful [`AuthStore::finish_pake`] answers (#197).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PakeFinished {
+    /// The backend's confirmation.
+    pub confirm: Vec<u8>,
+    /// The API token.
+    pub token: String,
+}
+
+/// The one PAKE session `POST /pair/start` opened (#197).
+struct PakeSession {
+    /// The id `finish` must name.
+    id: String,
+    /// The key the backend's half derived.
+    key: blue2th_proto::pake::SharedKey,
+    /// The code the session ran on: refused once it is no longer the active
+    /// one.
+    code: String,
+    /// When `start` opened it.
+    opened_at: SystemTime,
+}
+
+/// Bytes of entropy in a session id.
+const SESSION_ID_BYTES: usize = 16;
+
+impl AuthStore {
+    /// The active code's position in the queue, `(k, n)` with `k` counted
+    /// from 1, or `None` when no code is active (#197).
+    pub fn active_position(&self) -> Option<(u32, u32)> {
+        if self.pairing.is_empty() {
+            return None;
+        }
+        let remaining = u32::try_from(self.pairing.len()).unwrap_or(u32::MAX);
+        let total = self.armed_total.max(remaining);
+        Some((total - remaining + 1, total))
     }
 
-    /// A fixed instant to anchor the expiry tests, so they never depend on the
-    /// wall clock.
-    fn t0() -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    /// Set the binding `POST /pair/finish` checks against (#197).
+    pub fn set_binding(&mut self, binding: blue2th_proto::pake::Binding) {
+        self.binding = Some(binding);
     }
 
-    // Criterion: `generate_token()` yields a URL-safe token of at least 32 bytes
-    // of entropy. Base64url/hex carry at most 6/4 bits per character, so a token
-    // shorter than 43 characters cannot hold 32 bytes.
-    #[test]
-    fn test_generate_token_is_long_and_url_safe() {
-        let token = generate_token();
-        assert!(
-            token.len() >= 43,
-            "a {TOKEN_ENTROPY_BYTES}-byte token cannot be encoded in {} characters: {token}",
-            token.len()
-        );
-        assert!(
-            token
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-            "the token must be URL-safe (it travels in a header and a settings blob), got {token}"
-        );
+    /// The binding `POST /pair/finish` checks against, once set (#197).
+    pub fn binding(&self) -> Option<blue2th_proto::pake::Binding> {
+        self.binding
     }
 
-    // Criterion: the token is different on every call — a predictable token is
-    // no token at all.
-    #[test]
-    fn test_generate_token_differs_on_every_call() {
-        let tokens: Vec<String> = (0..8).map(|_| generate_token()).collect();
-        let mut unique = tokens.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), tokens.len(), "tokens repeated: {tokens:?}");
+    /// Record a `POST /pair/start` from `peer` against the per-address limit
+    /// (#197): see [`PairRateLimiter::check`].
+    pub fn check_start_rate(
+        &mut self,
+        peer: Option<std::net::IpAddr>,
+        now: std::time::Instant,
+    ) -> Result<(), Duration> {
+        self.start_limiter.check(peer, now)
     }
 
-    // Criterion: `PairingCode::mint()` is short and URL-safe — it is typed by
-    // hand and rides inside a `blue2th://pair?…` deep link.
-    #[test]
-    fn test_pairing_code_mint_is_short_and_url_safe() {
-        let code = PairingCode::mint(t0());
-        assert_eq!(code.code().chars().count(), PAIRING_CODE_LEN);
-        assert!(
-            code.code().chars().all(|c| c.is_ascii_alphanumeric()),
-            "a typed code must stay alphanumeric, got {}",
-            code.code()
-        );
-        assert_eq!(code.attempts(), 0);
-        assert!(!code.is_consumed());
+    /// Failed attempts counted against the armed codes, across `finish` and
+    /// `POST /pair` (#197).
+    pub fn failures(&self) -> u32 {
+        self.failures
     }
 
-    // Criterion: a minted code is different every time, or the "one-shot" rule
-    // would protect nothing.
-    #[test]
-    fn test_pairing_code_mint_differs_on_every_call() {
-        let codes: Vec<String> = (0..8)
-            .map(|_| PairingCode::mint(t0()).code().to_string())
-            .collect();
-        let mut unique = codes.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), codes.len(), "codes repeated: {codes:?}");
+    /// How many clients paired since the codes were armed (#197).
+    pub fn paired(&self) -> u32 {
+        self.paired
     }
 
-    // Criterion: `PairingCode::mint()` expires after `PAIRING_TTL`.
-    #[test]
-    fn test_pairing_code_mint_expires_after_the_ttl() {
-        let code = PairingCode::mint(t0());
-        assert_eq!(code.expires_at(), t0() + PAIRING_TTL);
-    }
-
-    // Criterion: `verify_code` accepts an unexpired, unconsumed, exactly
-    // matching code.
-    #[test]
-    fn test_verify_code_accepts_the_armed_code() {
-        let stored = PairingCode::armed("K7M2QX", t0() + PAIRING_TTL);
-        assert_eq!(verify_code(Some(&stored), "K7M2QX", t0()), Ok(()));
-    }
-
-    // Criterion: only an *exactly* matching code is accepted — not a prefix, not
-    // a code with something appended, not a different one. Case and surrounding
-    // whitespace are the sole tolerance, and only because a phone keyboard adds
-    // them (see `test_verify_code_accepts_a_hand_typed_code`).
-    #[test]
-    fn test_verify_code_rejects_anything_but_an_exact_match() {
-        let stored = PairingCode::armed("K7M2QX", t0() + PAIRING_TTL);
-        for submitted in ["K7M2Q", "K7M2QX7", "AAAAAA", "", "K7M2 QX"] {
-            assert_eq!(
-                verify_code(Some(&stored), submitted, t0()),
-                Err(PairError::Rejected),
-                "{submitted:?} is not the armed code"
-            );
+    /// Activate the next code when the active one has expired at `now`
+    /// (#197). The next code's five minutes start at the expiry instant.
+    pub fn advance(&mut self, now: SystemTime) -> QueueStep {
+        let Some(active) = self.pairing.first() else {
+            return QueueStep::Unchanged;
+        };
+        if now < active.expires_at() {
+            return QueueStep::Unchanged;
+        }
+        let expired_at = active.expires_at();
+        self.pairing.remove(0);
+        self.session = None;
+        match self.pairing.first_mut() {
+            Some(next) => {
+                next.expires_at = expired_at + PAIRING_TTL;
+                QueueStep::Activated
+            },
+            None => QueueStep::Ended,
         }
     }
 
-    // Criterion (usability): the code is typed on a phone, which capitalises the
-    // first character only and happily leaves a trailing space. Neither is a
-    // wrong code, and treating them as one spends a silent attempt.
-    #[test]
-    fn test_verify_code_accepts_a_hand_typed_code() {
-        let stored = PairingCode::armed("K7M2QX", t0() + PAIRING_TTL);
-        for submitted in ["k7m2qx", "K7m2qx", " K7M2QX ", "K7M2QX\n"] {
-            assert_eq!(
-                verify_code(Some(&stored), submitted, t0()),
-                Ok(()),
-                "{submitted:?} is the armed code as a phone keyboard renders it"
-            );
+    /// The active code, when it is still valid at `now`.
+    fn active_code(&self, now: SystemTime) -> Option<&PairingCode> {
+        self.pairing.first().filter(|code| now < code.expires_at())
+    }
+
+    /// `POST /pair/start`: open the one PAKE session on the active code,
+    /// replacing any open one (#197).
+    pub fn start_pake(
+        &mut self,
+        client_msg: &[u8],
+        now: SystemTime,
+    ) -> Result<PakeStarted, PairError> {
+        // Owned copy: the session keeps the code it ran on while the queue
+        // may move on.
+        let code = self
+            .active_code(now)
+            .map(|c| c.code().to_string())
+            .ok_or(PairError::Rejected)?;
+        let (half, msg) = blue2th_proto::pake::ServerHalf::start(&code);
+        let key = half.finish(client_msg).map_err(|_| PairError::Rejected)?;
+        let mut raw = [0u8; SESSION_ID_BYTES];
+        rand::thread_rng().fill(&mut raw[..]);
+        let id = blue2th_proto::pake::to_hex(&raw);
+        self.session = Some(PakeSession {
+            // Owned copy: the store keeps the id, the caller sends it.
+            id: id.clone(),
+            key,
+            code,
+            opened_at: now,
+        });
+        Ok(PakeStarted { session: id, msg })
+    }
+
+    /// `POST /pair/finish`: check the app's confirmation over `binding` and,
+    /// when it holds, consume the code and release the token (#197).
+    ///
+    /// An unknown, replaced or expired session, or one whose code is no longer
+    /// the active one, is refused without counting: nothing was guessed. A
+    /// confirmation that does not check out counts one failure.
+    pub fn finish_pake(
+        &mut self,
+        session: &str,
+        confirm: &[u8],
+        binding: &blue2th_proto::pake::Binding,
+        now: SystemTime,
+    ) -> Result<PakeFinished, PairError> {
+        let named = self
+            .session
+            .as_ref()
+            .is_some_and(|open| constant_time_eq(&open.id, session));
+        if !named {
+            return Err(PairError::Rejected);
         }
-    }
-
-    // Criterion (non-nominal, security): an expired code and an unknown one are
-    // **indistinguishable** — same error value and same message, so the reply
-    // cannot be used to enumerate. "No code armed" reads the same way.
-    #[test]
-    fn test_verify_code_cannot_tell_expired_from_unknown_or_unarmed() {
-        let expired = PairingCode::armed("K7M2QX", t0());
-        let armed = PairingCode::armed("K7M2QX", t0() + PAIRING_TTL);
-        let after_ttl = t0() + PAIRING_TTL + Duration::from_secs(1);
-
-        let expired_err = verify_code(Some(&expired), "K7M2QX", after_ttl)
-            .expect_err("an expired code must be refused");
-        let unknown_err =
-            verify_code(Some(&armed), "AAAAAA", t0()).expect_err("an unknown code must be refused");
-        let unarmed_err =
-            verify_code(None, "K7M2QX", t0()).expect_err("with no code armed nothing is accepted");
-
-        assert_eq!(expired_err, unknown_err);
-        assert_eq!(expired_err, unarmed_err);
-        assert_eq!(expired_err.to_string(), unknown_err.to_string());
-        assert_eq!(expired_err.to_string(), unarmed_err.to_string());
-    }
-
-    // Criterion: the code expires after `PAIRING_TTL` — accepted right up to the
-    // deadline, refused past it.
-    #[test]
-    fn test_verify_code_rejects_a_code_past_its_expiry() {
-        let stored = PairingCode::armed("K7M2QX", t0() + PAIRING_TTL);
-        assert_eq!(
-            verify_code(
-                Some(&stored),
-                "K7M2QX",
-                t0() + PAIRING_TTL - Duration::from_secs(1)
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            verify_code(
-                Some(&stored),
-                "K7M2QX",
-                t0() + PAIRING_TTL + Duration::from_secs(1)
-            ),
-            Err(PairError::Rejected)
-        );
-    }
-
-    // Criterion: a code is one-shot — once consumed, verifying it again fails.
-    #[test]
-    fn test_verify_code_rejects_a_consumed_code() {
-        let mut stored = PairingCode::armed("K7M2QX", t0() + PAIRING_TTL);
-        stored.consume();
-        assert_eq!(
-            verify_code(Some(&stored), "K7M2QX", t0()),
-            Err(PairError::Rejected)
-        );
-    }
-
-    // Criterion: after `MAX_PAIRING_ATTEMPTS` failures the armed code is
-    // invalidated — even the right code no longer works.
-    #[test]
-    fn test_verify_code_rejects_the_right_code_once_the_attempt_cap_is_reached() {
-        let mut stored = PairingCode::armed("K7M2QX", t0() + PAIRING_TTL);
-        for _ in 0..MAX_PAIRING_ATTEMPTS {
-            stored.register_failure();
+        // Consumed whatever happens next: a session answers one `finish`.
+        let open = self.session.take().ok_or(PairError::Rejected)?;
+        let alive = now
+            .duration_since(open.opened_at)
+            .is_ok_and(|age| age < PAKE_SESSION_TTL);
+        let on_active = self
+            .active_code(now)
+            .is_some_and(|code| code.code() == open.code);
+        if !alive || !on_active {
+            return Err(PairError::Rejected);
         }
-        assert_eq!(
-            verify_code(Some(&stored), "K7M2QX", t0()),
-            Err(PairError::Rejected),
-            "a short code with unlimited attempts is not a secret"
-        );
-    }
-
-    // Criterion: the cap is not tripped early — one attempt short of it, the
-    // right code is still accepted (a typo must not lock the operator out).
-    #[test]
-    fn test_verify_code_still_accepts_the_right_code_below_the_attempt_cap() {
-        let mut stored = PairingCode::armed("K7M2QX", t0() + PAIRING_TTL);
-        for _ in 0..MAX_PAIRING_ATTEMPTS - 1 {
-            stored.register_failure();
+        if !blue2th_proto::pake::check_confirm_a(&open.key, binding, confirm) {
+            self.count_failure();
+            return Err(PairError::Rejected);
         }
-        assert_eq!(verify_code(Some(&stored), "K7M2QX", t0()), Ok(()));
-    }
-
-    // Criterion: `POST /pair` with a valid armed code returns the token — at the
-    // store level, redeeming returns exactly the stored token.
-    #[test]
-    fn test_redeem_returns_the_stored_token() {
-        let mut store = AuthStore::with_token("stored-token-value");
-        let code = store.arm_pairing(t0());
-        assert_eq!(
-            store.redeem(&code, t0()),
-            Ok("stored-token-value".to_string())
-        );
-    }
-
-    // Criterion: a code is one-shot — the second redemption of the same code
-    // fails, even straight away and even though it has not expired.
-    #[test]
-    fn test_redeem_consumes_the_code_so_a_second_use_fails() {
-        let mut store = AuthStore::with_token("stored-token-value");
-        let code = store.arm_pairing(t0());
-        assert!(store.redeem(&code, t0()).is_ok());
-        assert_eq!(store.redeem(&code, t0()), Err(PairError::Rejected));
-    }
-
-    // Criterion: after `MAX_PAIRING_ATTEMPTS` failures the armed code is
-    // invalidated — brute force on the one open door is capped.
-    #[test]
-    fn test_redeem_invalidates_the_code_after_the_attempt_cap() {
-        let mut store = AuthStore::with_token("stored-token-value");
-        let code = store.arm_pairing(t0());
-        for _ in 0..MAX_PAIRING_ATTEMPTS {
-            assert_eq!(store.redeem("AAAAAA", t0()), Err(PairError::Rejected));
-        }
-        assert_eq!(
-            store.redeem(&code, t0()),
-            Err(PairError::Rejected),
-            "the armed code must be dead once the cap is reached"
-        );
-    }
-
-    // Criterion (non-nominal): pairing while no code is armed is refused, with
-    // the same error as a wrong code.
-    #[test]
-    fn test_redeem_without_an_armed_code_is_refused() {
-        let mut store = AuthStore::with_token("stored-token-value");
-        assert!(store.armed().is_none());
-        assert_eq!(store.redeem("K7M2QX", t0()), Err(PairError::Rejected));
-    }
-
-    // Criterion: arming a code replaces the previous one — the operator restarts
-    // the server (or runs `--pair`) to mint a fresh code, and the old one dies.
-    #[test]
-    fn test_arming_a_new_code_retires_the_previous_one() {
-        let mut store = AuthStore::with_token("stored-token-value");
-        let first = store.arm_pairing(t0());
-        let second = store.arm_pairing(t0());
-        assert_ne!(first, second);
-        assert_eq!(store.redeem(&first, t0()), Err(PairError::Rejected));
-        assert!(store.redeem(&second, t0()).is_ok());
-    }
-
-    // Criterion: the auth token is persisted and reloaded on restart, so a
-    // paired phone keeps working across a server restart.
-    #[test]
-    fn test_auth_store_round_trips_the_token_through_its_store() {
-        let path = temp_store("round-trip");
-        let minted = AuthStore::with_store(Some(path.clone()))
-            .token()
-            .to_string();
-        let reloaded = AuthStore::with_store(Some(path.clone()));
-        assert_eq!(reloaded.token(), minted);
-        let _ = std::fs::remove_dir_all(path.parent().expect("store parent"));
-    }
-
-    // Criterion: the token store is written `0600` — it is the credential to the
-    // whole API, and every user on the box can otherwise read it.
-    #[cfg(unix)]
-    #[test]
-    fn test_auth_store_persists_the_token_with_owner_only_permissions() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let path = temp_store("permissions");
-        let _store = AuthStore::with_store(Some(path.clone()));
-        let mode = std::fs::metadata(&path)
-            .expect("the token store must have been written")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "got {mode:o}");
-        let _ = std::fs::remove_dir_all(path.parent().expect("store parent"));
-    }
-
-    // Criterion (non-nominal): a malformed store mints a new token rather than
-    // disabling authentication — and persists it, so the next start is stable.
-    #[test]
-    fn test_auth_store_with_a_malformed_store_mints_a_new_token() {
-        let path = temp_store("malformed");
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create the store directory");
-        }
-        std::fs::write(&path, "{ not json at all").expect("write a malformed store");
-
-        let store = AuthStore::with_store(Some(path.clone()));
-        assert!(
-            !store.token().trim().is_empty(),
-            "a malformed store must never leave the API unauthenticated"
-        );
-        let reloaded = AuthStore::with_store(Some(path.clone()));
-        assert_eq!(
-            reloaded.token(),
-            store.token(),
-            "the newly minted token must have been persisted"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().expect("store parent"));
-    }
-
-    // Criterion: a missing store mints and persists a token on the first run —
-    // authentication is mandatory from the very first start, no migration.
-    #[test]
-    fn test_auth_store_with_a_missing_store_mints_and_persists() {
-        let path = temp_store("missing");
-        let store = AuthStore::with_store(Some(path.clone()));
-        assert!(!store.token().trim().is_empty());
-        assert!(
-            path.exists(),
-            "the token must have been written to {path:?}"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().expect("store parent"));
-    }
-
-    // Criterion (non-nominal): a store that was reloaded reports no minting, so
-    // a plain restart leaves the one open door shut.
-    #[test]
-    fn test_auth_store_reloading_a_token_reports_no_minting() {
-        let path = temp_store("reloaded-not-minted");
-        let first = AuthStore::with_store(Some(path.clone()));
-        assert!(
-            first.minted_a_new_token(),
-            "the very first run has nobody paired and must offer a code"
-        );
-        assert!(
-            !AuthStore::with_store(Some(path.clone())).minted_a_new_token(),
-            "a restart that reloaded its token must not re-open pairing"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().expect("store parent"));
-    }
-
-    // Criterion (non-nominal, spec): a missing or malformed store mints a token
-    // and therefore *invalidates every paired client* — the caller has to know,
-    // or the operator's phone would stop working with no code armed to fix it.
-    #[test]
-    fn test_auth_store_reports_minting_when_the_store_is_unusable() {
-        for (name, body) in [
-            ("unusable-malformed", "{ not json at all"),
-            ("unusable-empty-token", r#"{"token":""}"#),
-        ] {
-            let path = temp_store(name);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).expect("create the store directory");
-            }
-            std::fs::write(&path, body).expect("write the unusable store");
-            assert!(
-                AuthStore::with_store(Some(path.clone())).minted_a_new_token(),
-                "{body} leaves every client unpaired, so pairing must re-open"
-            );
-            let _ = std::fs::remove_dir_all(path.parent().expect("store parent"));
-        }
-    }
-
-    // Criterion (test isolation): `new()` is disk-free — two instances hold
-    // different tokens, which they could not if either had read a shared file.
-    #[test]
-    fn test_auth_store_new_is_disk_free() {
-        assert_ne!(AuthStore::new().token(), AuthStore::new().token());
-    }
-
-    // Criterion: `rotate` mints a new token and persists it, so an operator can
-    // revoke every paired client.
-    #[test]
-    fn test_rotate_replaces_and_persists_the_token() {
-        let path = temp_store("rotate");
-        let mut store = AuthStore::with_store(Some(path.clone()));
-        let before = store.token().to_string();
-        let after = store.rotate().to_string();
-        assert_ne!(before, after);
-        assert_eq!(
-            AuthStore::with_store(Some(path.clone())).token(),
-            after,
-            "the rotated token must be the one a restart reloads"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().expect("store parent"));
-    }
-
-    // Criterion: every route requires `Authorization: Bearer <token>` — the
-    // header parser reads the credential, case-insensitively on the scheme.
-    #[test]
-    fn test_bearer_token_extracts_the_credential() {
-        assert_eq!(bearer_token(Some("Bearer abc123")), Some("abc123"));
-        assert_eq!(bearer_token(Some("bearer abc123")), Some("abc123"));
-        assert_eq!(bearer_token(Some("Bearer   abc123")), Some("abc123"));
-    }
-
-    // Criterion: a missing or malformed `Authorization` header carries no
-    // credential at all (and must therefore be refused).
-    #[test]
-    fn test_bearer_token_rejects_a_missing_or_malformed_header() {
-        for header in [
-            None,
-            Some(""),
-            Some("Bearer"),
-            Some("Bearer "),
-            Some("abc123"),
-            Some("Basic abc123"),
-        ] {
-            assert_eq!(bearer_token(header), None, "{header:?} carries no bearer");
-        }
-    }
-
-    // Criterion: the guard accepts exactly the stored token and nothing else.
-    #[test]
-    fn test_is_authorised_accepts_only_the_stored_token() {
-        assert!(is_authorised("s3cret", Some("Bearer s3cret")));
-        assert!(!is_authorised("s3cret", Some("Bearer s3cre")));
-        assert!(!is_authorised("s3cret", Some("Bearer s3cret ")));
-        assert!(!is_authorised("s3cret", Some("Bearer S3CRET")));
-        assert!(!is_authorised("s3cret", None));
-    }
-
-    // Criterion: the store applies the same rule as the pure helper — the guard
-    // has one implementation, not two.
-    #[test]
-    fn test_auth_store_authorises_its_own_token_only() {
-        let store = AuthStore::with_token("s3cret");
-        assert!(store.authorises(Some("Bearer s3cret")));
-        assert!(!store.authorises(Some("Bearer other")));
-        assert!(!store.authorises(None));
+        self.consume_active(now);
+        Ok(PakeFinished {
+            confirm: blue2th_proto::pake::confirm_b(&open.key, binding).to_vec(),
+            // Owned copy: the token is handed out, the store keeps its own.
+            token: self.token.clone(),
+        })
     }
 }
+
+/// The per-source-address limit on `POST /pair/start` (#197):
+/// [`PAIR_START_LIMIT`] requests in a sliding [`PAIR_START_WINDOW`].
+#[derive(Debug, Default)]
+pub struct PairRateLimiter {
+    /// The instants of the requests still inside the window, per source
+    /// address; `None` is the shared key of the requests with no address.
+    seen: std::collections::HashMap<
+        Option<std::net::IpAddr>,
+        std::collections::VecDeque<std::time::Instant>,
+    >,
+}
+
+impl PairRateLimiter {
+    /// A limiter that has seen nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a request from `peer` at `now`: `Ok` when it passes, or how
+    /// long until it would. A request with no known address is counted under
+    /// one shared key. A refused request is not recorded.
+    pub fn check(
+        &mut self,
+        peer: Option<std::net::IpAddr>,
+        now: std::time::Instant,
+    ) -> Result<(), Duration> {
+        let inside =
+            |at: &std::time::Instant| now.saturating_duration_since(*at) < PAIR_START_WINDOW;
+        // Addresses whose requests all left the window are forgotten, so a
+        // scan from many addresses does not grow the map for good.
+        self.seen.retain(|_, times| times.iter().any(inside));
+        let times = self.seen.entry(peer).or_default();
+        times.retain(inside);
+        if times.len() >= PAIR_START_LIMIT {
+            let oldest = times.front().copied().unwrap_or(now);
+            return Err((oldest + PAIR_START_WINDOW).saturating_duration_since(now));
+        }
+        times.push_back(now);
+        Ok(())
+    }
+}
+
+/// The `Retry-After` value of a wait, in whole seconds (#197), rounded up so
+/// a client is never told to come back before it would pass.
+pub fn retry_after_secs(wait: Duration) -> u64 {
+    wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod pairing_tests;

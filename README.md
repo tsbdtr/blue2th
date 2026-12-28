@@ -26,7 +26,7 @@ flowchart LR
     S1(("🔊 Speaker 1"))
     S2(("🔊 Speaker 2"))
 
-    UI -- "HTTP over the LAN<br/>(paired, bearer token)" --> API
+    UI -- "HTTPS over the LAN<br/>(paired, bearer token)" --> API
     UI -- "Web API<br/>(OAuth + PKCE)" --> SP
     SP -- "Spotify Connect stream" --> LS
     LS --> PW
@@ -92,13 +92,12 @@ work.
 ## Status
 
 **This is a working prototype**, built for one household: one PC, one phone,
-two speakers, and validated on that hardware only. The audio path still drives
-PipeWire through `pactl`, chosen for the prototype; the move to PipeWire's
-native API is tracked in the v0.2.0 milestone. The interface is the prototype's
-too, with a redesign under way. It does what it says; expect rough edges around
-it.
+two speakers, and validated on that hardware only. The audio path drives
+PipeWire through its native API (`libpipewire-0.3`) since #79. The interface
+is still the prototype's, with a redesign under way. It does what it says;
+expect rough edges around it.
 
-Version 0.1.0. Everything the design describes is shipped and validated on
+Version 0.2.0. Everything the design describes is shipped and validated on
 hardware: discovery, connection, playback to one speaker, fan-out to two,
 Spotify. What remains is robustness work — reconnection, background reliability
 on Android, speaker calibration.
@@ -126,9 +125,13 @@ a pre-commit hook and a Conventional Commits check. Every change reaches
 [`docs/RELEASING.md`](docs/RELEASING.md) says how a release is made and how to
 verify one.
 
-BlueZ, PipeWire and `librespot` are not testable in CI: the pure logic is
-unit-tested, the hardware boundary is checked by hand. That is a stated
-philosophy, not a gap.
+`scripts/e2e.sh` drives the browser frontend, served by the real server, in a
+headless Chromium. It needs `podman` and `dx`, and runs in a container without
+network: BlueZ is mocked there and the speakers are PipeWire sinks, so yours are
+not touched. CI runs it on every pull request.
+
+Real Bluetooth, a real speaker and `librespot` are not testable in CI: that part
+is checked by hand. That is a stated philosophy, not a gap.
 
 **For contributors who use Claude or another coding assistant**: the repository
 ships its own instructions. [`CLAUDE.md`](CLAUDE.md) holds the project's rules —

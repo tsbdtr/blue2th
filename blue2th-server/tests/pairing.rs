@@ -37,7 +37,11 @@ fn app_with(store: AuthStore) -> axum::Router {
 /// A router whose store has a code armed at `armed_at`, plus that code.
 fn app_with_code_armed_at(armed_at: SystemTime) -> (axum::Router, String) {
     let mut store = AuthStore::with_token(TOKEN);
-    let code = store.arm_pairing(armed_at);
+    let code = store
+        .arm_pairing(1, armed_at)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     (app_with(store), code)
 }
 
@@ -58,7 +62,7 @@ async fn post_pair(app: axum::Router, code: &str) -> Result<(StatusCode, String)
 async fn post_pair_raw(app: axum::Router, body: &str) -> Result<(StatusCode, String), String> {
     let request = Request::builder()
         .method("POST")
-        .uri("/pair")
+        .uri("/api/pair")
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .map_err(|e| format!("build request: {e}"))?;
@@ -121,6 +125,35 @@ async fn test_pair_with_an_already_used_code_is_unauthorised() {
     );
 }
 
+// Criterion (#160): `--pair 2` pairs two clients from one start — a browser
+// and a phone. Each armed code gets the token over `POST /pair`; a third call
+// with a code already used is refused.
+#[tokio::test]
+async fn test_pair_two_armed_codes_each_get_the_token_once() {
+    let mut store = AuthStore::with_token(TOKEN);
+    let codes = store.arm_pairing(2, SystemTime::now());
+    assert_eq!(codes.len(), 2, "--pair 2 must arm two codes, got {codes:?}");
+    let browser = codes.first().cloned().unwrap_or_default();
+    let phone = codes.get(1).cloned().unwrap_or_default();
+    // Cloned: the router shares its state, so every call sees the codes the
+    // previous ones consumed.
+    let app = app_with(store);
+
+    for code in [&browser, &phone] {
+        let (status, body) = post_pair(app.clone(), code).await.expect("POST /pair");
+        assert_eq!(status, StatusCode::OK, "code {code}: {body}");
+        let parsed: PairResponse = serde_json::from_str(&body).expect("parse PairResponse");
+        assert_eq!(parsed.token, TOKEN);
+    }
+
+    let (third, _) = post_pair(app, &browser).await.expect("third POST /pair");
+    assert_eq!(
+        third,
+        StatusCode::UNAUTHORIZED,
+        "a code already used must be refused"
+    );
+}
+
 // Criterion (non-nominal): pairing while no code is armed is refused; the
 // operator's move is to restart the server (or run `--pair`) to mint one.
 #[tokio::test]
@@ -137,7 +170,10 @@ async fn test_pair_without_an_armed_code_is_unauthorised() {
 #[tokio::test]
 async fn test_pair_failures_are_indistinguishable() {
     let (armed_app, code) = app_with_code_armed_at(SystemTime::now());
-    let (_, unknown) = post_pair(armed_app, "AAAAAA").await.expect("unknown code");
+    let (unknown_status, unknown) = post_pair(armed_app, "AAAAAA").await.expect("unknown code");
+    // Pinned, so four identical 404s from an unserved route cannot pass as
+    // four indistinguishable refusals.
+    assert_eq!(unknown_status, StatusCode::UNAUTHORIZED);
 
     let (expired_app, expired_code) =
         app_with_code_armed_at(SystemTime::now() - PAIRING_TTL - Duration::from_secs(1));
@@ -188,6 +224,12 @@ async fn test_pair_with_a_malformed_body_is_a_client_error() {
     for body in ["{ not valid json }", "{}", "\"K7M2QX\""] {
         let (app, _code) = app_with_code_armed_at(SystemTime::now());
         let (status, _) = post_pair_raw(app, body).await.expect("POST /pair");
+        // A 404 is a client error too: without this, an unserved route would pass.
+        assert_ne!(
+            status,
+            StatusCode::NOT_FOUND,
+            "POST /api/pair must be served"
+        );
         assert!(
             status.is_client_error(),
             "{body} must be refused as a client error, got {status}"

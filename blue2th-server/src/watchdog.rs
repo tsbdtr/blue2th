@@ -18,6 +18,18 @@
 //! period follows: short-ish in the foreground (only a crash can cut the feed
 //! there), long in the background (the freeze is expected), and a `Gone` report
 //! pauses at once without waiting for any of it.
+//!
+//! A presence report is positive evidence of liveness, so on any report other
+//! than `Gone` the idle clock restarts while no reader is connected. Without
+//! that, a `Foreground` report arriving after a long background idle would apply
+//! the shorter foreground grace to time already spent under the longer one, and
+//! the very next tick would pause the playback the user just came back to.
+//! Accounting the elapsed time per presence was considered and rejected: more
+//! bookkeeping for the same outcome, and a second clock to keep honest.
+//!
+//! The clock is a parameter (`now: Instant`) rather than `Instant::now()` read
+//! inside, so the arithmetic — minutes of idle time against a grace period — is a
+//! unit test instead of a sleep.
 
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -84,46 +96,56 @@ impl SseWatch {
         // A returning reader re-arms the watchdog for the next departure.
         self.paused.store(false, Ordering::SeqCst);
         SseGuard {
-            watch: std::sync::Arc::clone(self),
+            watch: Some(std::sync::Arc::clone(self)),
         }
     }
 
-    /// Whether playback should be paused now, claiming the right to do it so the
-    /// following ticks stay quiet until a reader comes back.
-    pub fn claim_idle_pause(&self, grace: Duration) -> bool {
+    /// Whether playback should be paused at `now`, claiming the right to do it so
+    /// the following ticks stay quiet until a reader comes back. `Some(idle)`
+    /// carries how long the feed has been empty, for the log line.
+    pub fn claim_idle_pause(&self, grace: Duration, now: Instant) -> Option<Duration> {
         if self.paused.load(Ordering::SeqCst) {
-            return false;
+            return None;
         }
         let empty_for = self
             .empty_since
             .lock()
             .ok()
-            .and_then(|since| since.map(|instant| instant.elapsed()));
+            .and_then(|since| since.map(|instant| now.saturating_duration_since(instant)));
         if !should_pause_on_idle(self.readers.load(Ordering::SeqCst), empty_for, grace) {
-            return false;
+            return None;
         }
         self.paused.store(true, Ordering::SeqCst);
-        true
+        empty_for
     }
 
-    /// Drop a reader, starting the idle clock when it was the last one.
-    fn release(&self) {
+    /// Drop a reader, starting the idle clock at `now` when it was the last one.
+    fn release(&self, now: Instant) {
         // `fetch_sub` returns the previous value: 1 means we just removed the last.
         if self.readers.fetch_sub(1, Ordering::SeqCst) == 1 {
             if let Ok(mut empty_since) = self.empty_since.lock() {
-                *empty_since = Some(Instant::now());
+                *empty_since = Some(now);
             }
         }
     }
 
-    /// Record what the app says it is doing.
-    pub fn set_presence(&self, presence: ClientPresence) {
+    /// Record what the app says it is doing, as reported at `now`. Any report
+    /// other than `Gone` is proof the app is alive at `now`, so while no reader is
+    /// connected the idle clock restarts there. `Gone` leaves it alone: the handler
+    /// pauses at once, and the clock keeps counting from the reader's departure.
+    /// The pause claim is untouched either way — only a returning reader
+    /// (`subscribe`) re-arms it, so an app that thaws for a moment, reports and
+    /// freezes again is not paused twice for the same idle period.
+    pub fn set_presence(&self, presence: ClientPresence, now: Instant) {
         if let Ok(mut slot) = self.presence.lock() {
             *slot = Some(presence);
         }
-        // A report means the app is alive right now, so the next departure gets a
-        // fresh claim — otherwise a pause claimed earlier would suppress it.
-        self.paused.store(false, Ordering::SeqCst);
+        if presence == ClientPresence::Gone || self.readers.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        if let Ok(mut empty_since) = self.empty_since.lock() {
+            *empty_since = Some(now);
+        }
     }
 
     /// The app's last reported presence, defaulting to foreground.
@@ -139,107 +161,40 @@ impl SseWatch {
     pub fn readers(&self) -> usize {
         self.readers.load(Ordering::SeqCst)
     }
+
+    /// The raw idle-clock stamp, so a test can pin the invariant the field
+    /// documents (`None` while a reader is connected). Nothing outside the tests
+    /// reads it: `claim_idle_pause` is the production view of this clock.
+    #[cfg(test)]
+    fn empty_since(&self) -> Option<Instant> {
+        self.empty_since.lock().ok().and_then(|since| *since)
+    }
 }
 
 /// Keeps a reader counted for as long as it is held. Dropping it — the stream
 /// ending, the client vanishing, the task being cancelled — releases the reader.
 pub struct SseGuard {
-    watch: std::sync::Arc<SseWatch>,
+    /// Taken by `release_at`, so the drop that follows has nothing left to release.
+    watch: Option<std::sync::Arc<SseWatch>>,
+}
+
+impl SseGuard {
+    /// Release the reader as of `now`. Production lets the drop do this with the
+    /// real clock; tests use this to place the departure on a chosen instant.
+    pub fn release_at(mut self, now: Instant) {
+        if let Some(watch) = self.watch.take() {
+            watch.release(now);
+        }
+    }
 }
 
 impl Drop for SseGuard {
     fn drop(&mut self) {
-        self.watch.release();
+        if let Some(watch) = self.watch.take() {
+            watch.release(Instant::now());
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Criterion: a feed with no reader for longer than the grace period is idle.
-    #[test]
-    fn test_should_pause_on_idle_after_grace_with_no_reader() {
-        assert!(should_pause_on_idle(
-            0,
-            Some(FOREGROUND_GRACE + Duration::from_secs(1)),
-            FOREGROUND_GRACE
-        ));
-    }
-
-    // Criterion: a reader still connected never triggers a pause, however long the
-    // feed has been up — this must not become a second foreground detector.
-    #[test]
-    fn test_should_pause_on_idle_never_with_a_reader() {
-        assert!(!should_pause_on_idle(
-            1,
-            Some(BACKGROUND_GRACE * 10),
-            FOREGROUND_GRACE
-        ));
-    }
-
-    // Criterion: inside the grace period (a restarting app, a brief network drop)
-    // playback is left alone; so is a feed that never had a reader.
-    #[test]
-    fn test_should_pause_on_idle_waits_out_the_grace_period() {
-        assert!(!should_pause_on_idle(
-            0,
-            Some(FOREGROUND_GRACE - Duration::from_secs(1)),
-            FOREGROUND_GRACE
-        ));
-        assert!(!should_pause_on_idle(0, None, FOREGROUND_GRACE));
-    }
-
-    // Criterion: the guard counts a reader while alive and releases it on drop,
-    // which is what turns a vanished client into an idle feed.
-    #[test]
-    fn test_guard_counts_readers_and_releases_on_drop() {
-        let watch = std::sync::Arc::new(SseWatch::default());
-        let first = watch.subscribe();
-        let second = watch.subscribe();
-        assert_eq!(watch.readers(), 2);
-
-        drop(second);
-        assert_eq!(watch.readers(), 1);
-        // Still one reader: not idle yet, whatever the grace period.
-        assert!(!watch.claim_idle_pause(Duration::from_secs(0)));
-
-        drop(first);
-        assert_eq!(watch.readers(), 0);
-        assert!(watch.claim_idle_pause(Duration::from_secs(0)));
-    }
-
-    // Criterion: a backgrounded app gets a far longer grace than one on screen —
-    // Android freezes it within seconds, so the dropped feed says nothing about
-    // the user having left.
-    #[test]
-    fn test_grace_follows_the_reported_presence() {
-        assert_eq!(grace_for(ClientPresence::Foreground), FOREGROUND_GRACE);
-        assert_eq!(grace_for(ClientPresence::Background), BACKGROUND_GRACE);
-        assert!(BACKGROUND_GRACE > FOREGROUND_GRACE);
-    }
-
-    // Criterion: presence defaults to foreground until the app reports, so a
-    // client that never posts keeps the tighter grace.
-    #[test]
-    fn test_presence_defaults_to_foreground_and_is_recorded() {
-        let watch = SseWatch::default();
-        assert_eq!(watch.presence(), ClientPresence::Foreground);
-        watch.set_presence(ClientPresence::Background);
-        assert_eq!(watch.presence(), ClientPresence::Background);
-    }
-
-    // Criterion: the pause is claimed once per departure, so the watchdog does not
-    // re-pause on every tick while the app stays away.
-    #[test]
-    fn test_idle_pause_is_claimed_once_per_departure() {
-        let watch = std::sync::Arc::new(SseWatch::default());
-        drop(watch.subscribe());
-        assert!(watch.claim_idle_pause(Duration::from_secs(0)));
-        assert!(!watch.claim_idle_pause(Duration::from_secs(0)));
-
-        // A reader coming back re-arms it for the next departure.
-        drop(watch.subscribe());
-        assert!(watch.claim_idle_pause(Duration::from_secs(0)));
-    }
-}
+mod tests;

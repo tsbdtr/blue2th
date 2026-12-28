@@ -20,23 +20,25 @@
 
 /// A JNI failure, carrying the Java exception's own message when there was one.
 ///
-/// Only ever built on Android, where the JNI calls live; the desktop build keeps
-/// the type so the error path compiles and stays testable.
+/// Only built on Android, where the JNI calls live: elsewhere nothing could
+/// construct one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg(target_os = "android")]
 pub struct JniError(String);
 
+#[cfg(target_os = "android")]
 impl std::fmt::Display for JniError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
+#[cfg(target_os = "android")]
 impl std::error::Error for JniError {}
 
+#[cfg(target_os = "android")]
 impl JniError {
     /// Wrap a message (a Java exception's `toString()`, or a Rust-side detail).
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn new(msg: impl Into<String>) -> Self {
         Self(msg.into())
     }
@@ -138,45 +140,4 @@ pub fn multicast_supported() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Criterion: the JNI preflight result is **cached** — the probe runs once and
-    // every later read returns the same verdict, so no JNI call is attempted per
-    // button render.
-    #[test]
-    fn test_multicast_supported_is_stable_across_calls() {
-        let first = multicast_supported();
-        for _ in 0..4 {
-            assert_eq!(
-                multicast_supported(),
-                first,
-                "the preflight verdict is cached, so it cannot change mid-run"
-            );
-        }
-    }
-
-    // Criterion (non-nominal): off Android the multicast lock is a no-op stub and
-    // the browse still runs, so the verdict is positive on a desktop build.
-    #[test]
-    #[cfg(not(target_os = "android"))]
-    fn test_multicast_supported_is_true_off_android() {
-        assert!(
-            multicast_supported(),
-            "off Android there is nothing to lock: the browse runs anyway"
-        );
-    }
-
-    // Criterion: a shared JNI helper surfaces the Java exception's own detail,
-    // so the settings page error card shows the cause rather than the jni
-    // crate's generic "Java exception was thrown".
-    #[test]
-    fn test_jni_error_displays_the_captured_detail() {
-        let err = JniError::new("java.lang.SecurityException: no multicast");
-        assert_eq!(
-            err.to_string(),
-            "java.lang.SecurityException: no multicast",
-            "the captured Java detail must reach the user unchanged"
-        );
-    }
-}
+mod tests;

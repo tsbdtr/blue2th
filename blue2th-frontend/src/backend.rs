@@ -7,15 +7,21 @@
 use std::time::Duration;
 
 use blue2th_proto::{
-    AuthCallbackRequest, AuthUrlResponse, ClientPresence, ConfigRequest, DeviceInfo, HealthStatus,
-    NowPlaying, OffsetRequest, PairRequest, PairResponse, PlaybackState, PresenceRequest,
-    ProtocolMismatch, ServerConfig, SpotifyAuthState, SpotifyState, TargetsState, VolumeRequest,
+    api_url, AuthCallbackRequest, AuthUrlResponse, ClientPresence, ConfigRequest, DeviceInfo,
+    HealthStatus, NowPlaying, OffsetRequest, PlaybackState, PresenceRequest, ProtocolMismatch,
+    ServerConfig, SpotifyAuthState, SpotifyState, TargetsState, VolumeRequest,
 };
+// The browser pairs over `POST /api/pair`; the native app through the PAKE of
+// #197.
+#[cfg(not(target_arch = "wasm32"))]
+use blue2th_proto::{PairFinishRequest, PairFinishResponse, PairStartRequest, PairStartResponse};
+#[cfg(target_arch = "wasm32")]
+use blue2th_proto::{PairRequest, PairResponse};
 use futures::StreamExt;
 
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, ConfigSync};
 
-/// How long the app keeps reading the `/scan` SSE feed before stopping. The
+/// How long the app keeps reading the `/api/scan` SSE feed before stopping. The
 /// backend caps discovery on its side too; this is the client-side window.
 const SCAN_WINDOW: Duration = Duration::from_secs(8);
 
@@ -37,6 +43,15 @@ pub struct BackendError {
     /// the status mapping. Kept apart from `not_paired`, which is about this app
     /// and its backend: the two are different failures with different remedies.
     pairing_failed: bool,
+    /// Whether the backend presented a key other than the one pinned for it
+    /// (#196). Typed like `not_paired`: an identity change is neither an
+    /// unreachable backend nor an unpaired one.
+    identity_changed: bool,
+    /// Whether the backend refused the pairing exchange (#197): a 401 on
+    /// `start` or `finish`, or a confirmation that does not check out.
+    pairing_refused: bool,
+    /// Whether the backend rate-limited the pairing exchange (#197).
+    rate_limited: bool,
     /// The status the backend answered, when this failure came from a response.
     /// Retained, not interpreted: a status only acquires a meaning where a route
     /// gives it one.
@@ -50,6 +65,9 @@ impl BackendError {
             not_paired: false,
             mismatch: None,
             pairing_failed: false,
+            identity_changed: false,
+            pairing_refused: false,
+            rate_limited: false,
             status: None,
         }
     }
@@ -62,6 +80,9 @@ impl BackendError {
             not_paired: false,
             mismatch: Some(mismatch),
             pairing_failed: false,
+            identity_changed: false,
+            pairing_refused: false,
+            rate_limited: false,
             status: None,
         }
     }
@@ -81,6 +102,9 @@ impl BackendError {
             not_paired: true,
             mismatch: None,
             pairing_failed: false,
+            identity_changed: false,
+            pairing_refused: false,
+            rate_limited: false,
             status: None,
         }
     }
@@ -102,6 +126,9 @@ impl BackendError {
             not_paired: false,
             mismatch: None,
             pairing_failed: true,
+            identity_changed: false,
+            pairing_refused: false,
+            rate_limited: false,
             status: None,
         }
     }
@@ -111,6 +138,51 @@ impl BackendError {
     /// mode and tap again.
     pub fn is_pairing_failed(&self) -> bool {
         self.pairing_failed
+    }
+
+    /// The typed "this backend's identity changed" failure: its TLS handshake
+    /// presented a key other than the one pinned at pairing (#196).
+    pub fn identity_changed() -> Self {
+        Self {
+            identity_changed: true,
+            ..Self::new(IDENTITY_CHANGED)
+        }
+    }
+
+    /// Whether this failure is a refused key — pair again — rather than an
+    /// unreachable backend.
+    pub fn is_identity_changed(&self) -> bool {
+        self.identity_changed
+    }
+
+    /// The typed "the backend refused the pairing" failure (#197): a 401 on
+    /// `start` or `finish`, or a backend confirmation that does not check out.
+    /// One failure for all of them: the app cannot tell a wrong code from an
+    /// expired one, and must not pretend to.
+    pub fn pairing_refused() -> Self {
+        Self {
+            pairing_refused: true,
+            ..Self::new(PAIRING_REFUSED)
+        }
+    }
+
+    /// Whether this failure is a refused pairing.
+    pub fn is_pairing_refused(&self) -> bool {
+        self.pairing_refused
+    }
+
+    /// The typed "too many pairing attempts" failure (#197): a 429 on
+    /// `start`.
+    pub fn pairing_rate_limited() -> Self {
+        Self {
+            rate_limited: true,
+            ..Self::new(PAIRING_RATE_LIMITED)
+        }
+    }
+
+    /// Whether this failure is a rate-limited pairing.
+    pub fn is_pairing_rate_limited(&self) -> bool {
+        self.rate_limited
     }
 
     /// The HTTP status the backend answered, when this failure came from a
@@ -130,7 +202,7 @@ impl BackendError {
     /// only there — means the speaker refused the Bluetooth bond. Pure.
     ///
     /// Applied by `connect_device` alone, so no other route can set the flag: a
-    /// `409` from `/spotify/play` while disconnected keeps meaning what it says.
+    /// `409` from `/api/spotify/play` while disconnected keeps meaning what it says.
     /// A [`BackendError::not_paired`] passes through untouched — a 401 on the
     /// connect route is still "pair the app with the backend".
     fn pairing_failure_if_conflict(self) -> Self {
@@ -167,6 +239,18 @@ pub const NO_BACKEND_CONFIGURED: &str = "no backend configured";
 /// answered 401 (phase 6.4).
 pub const NOT_PAIRED: &str = "not paired";
 
+/// Message carried by a refused pairing (#197). The screens show a localised
+/// message instead, read from the typed flag.
+pub const PAIRING_REFUSED: &str = "pairing refused";
+
+/// Message carried by a rate-limited pairing (#197). The screens show a
+/// localised message instead, read from the typed flag.
+pub const PAIRING_RATE_LIMITED: &str = "too many pairing attempts";
+
+/// Message carried by a refused backend key (#196). The screens show a
+/// localised message instead, read from the typed flag.
+pub const IDENTITY_CHANGED: &str = "backend identity changed";
+
 /// Fallback message for a refused Bluetooth pairing carried by a response with
 /// no body. The screen shows the localised `device.pairing_failed` instead; this
 /// is what the error carries for logs and for `Display`.
@@ -183,9 +267,10 @@ fn status_line(status: u16) -> String {
     format!("HTTP {status}")
 }
 
-/// Build the `{base}/pair` URL, tolerating a trailing slash on the base.
+/// Build the `{base}/api/pair` URL, tolerating a trailing slash on the base.
+#[cfg(any(test, target_arch = "wasm32"))]
 fn pair_url(base: &str) -> String {
-    format!("{}/pair", base.trim_end_matches('/'))
+    api_url(base, "pair")
 }
 
 /// The `Authorization` header value carrying `token`.
@@ -224,30 +309,253 @@ fn backend_error_for(status: u16, body: &str) -> BackendError {
 /// The active backend's base URL **and** token, or a typed failure. Pure.
 ///
 /// Nothing configured fails with [`NO_BACKEND_CONFIGURED`]; an active backend
-/// that was never paired fails with [`BackendError::not_paired`] — in both cases
-/// before any request is built, so an unpaired app never waits on a timeout.
+/// that is not paired by [`crate::settings::entry_paired`] fails with
+/// [`BackendError::not_paired`] — in both cases before any request is built, so
+/// an unpaired app never waits on a timeout, and a token never leaves for a
+/// TLS backend no pin verifies (#196).
 fn authed_base_from(settings: &AppSettings) -> Result<(String, String), BackendError> {
     let base = base_url_from(settings)?;
     let token = settings
-        .active_token()
+        .active_backend()
+        .and_then(bearer_of)
         .ok_or_else(BackendError::not_paired)?;
     Ok((base, token))
 }
 
-/// `POST {base}/pair` — exchange a short-lived pairing code for the backend's
-/// long-lived API token. The one call that carries no bearer, since the app has
-/// none yet.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub async fn pair(base: &str, code: &str) -> Result<String, BackendError> {
-    let request = reqwest::Client::new()
-        .post(pair_url(base))
+/// The token `entry` may send: its own, when it is paired on this client and
+/// build, and none otherwise (#196). Pure.
+fn bearer_of(entry: &crate::settings::BackendEntry) -> Option<String> {
+    let paired =
+        crate::settings::entry_paired(entry, crate::settings::CLIENT_KIND, cfg!(debug_assertions));
+    // Owned copy: the token outlives the settings snapshot it is read from.
+    paired.then(|| entry.token.clone()).flatten()
+}
+
+/// What a call aimed at an explicit backend carries: that entry's token, and
+/// the pin its handshake must present (#196).
+struct Credentials {
+    token: String,
+    pin: Option<String>,
+}
+
+/// The credentials of `entry`, when it is paired on this client and build.
+fn credentials_of(entry: &crate::settings::BackendEntry) -> Option<Credentials> {
+    Some(Credentials {
+        token: bearer_of(entry)?,
+        // Owned copy: the credentials outlive the entry, which may be removed.
+        pin: entry.pin.clone(),
+    })
+}
+
+/// The client for an explicit backend, pinned by `credentials`, and the token
+/// its requests carry.
+fn explicit_client<'a>(
+    base: &str,
+    credentials: Option<&'a Credentials>,
+) -> Result<(BackendClient, Option<&'a str>), BackendError> {
+    let client = client_for(base, credentials.and_then(|c| c.pin.as_deref()))?;
+    Ok((client, credentials.map(|c| c.token.as_str())))
+}
+
+/// The client of one backend: the TLS module's on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+type BackendClient = crate::tls::TlsClient;
+
+/// The client of one backend: `fetch`'s in the browser.
+#[cfg(target_arch = "wasm32")]
+type BackendClient = BrowserClient;
+
+/// The client every request to one backend goes through: on native targets the
+/// TLS module's, accepting only the key `pin` names (any key when it names
+/// none); in the browser, `fetch`'s, which does its own TLS (#196).
+#[cfg(not(target_arch = "wasm32"))]
+fn client_for(url: &str, pin: Option<&str>) -> Result<BackendClient, BackendError> {
+    crate::tls::client_for(url, pin.and_then(crate::tls::Pin::parse))
+        .map_err(|e| BackendError::new(e.to_string()))
+}
+
+/// The browser's client: `fetch` does the TLS, so there is no pin to check.
+#[cfg(target_arch = "wasm32")]
+fn client_for(_url: &str, _pin: Option<&str>) -> Result<BackendClient, BackendError> {
+    Ok(BrowserClient(reqwest::Client::new()))
+}
+
+/// The browser's stand-in for the TLS module's client.
+#[cfg(target_arch = "wasm32")]
+struct BrowserClient(reqwest::Client);
+
+#[cfg(target_arch = "wasm32")]
+impl BrowserClient {
+    fn http(&self) -> &reqwest::Client {
+        &self.0
+    }
+}
+
+/// The pin of the key the client's handshake presented, as stored.
+#[cfg(not(target_arch = "wasm32"))]
+fn presented_pin(client: &BackendClient) -> Option<String> {
+    client.presented_pin().map(|pin| pin.to_hex())
+}
+
+/// The browser never sees the backend's key.
+#[cfg(target_arch = "wasm32")]
+fn presented_pin(_client: &BackendClient) -> Option<String> {
+    None
+}
+
+/// A failed request as a typed error: a refused key is
+/// [`BackendError::identity_changed`], recognised by type; anything else keeps
+/// its whole source chain as the message.
+fn transport_error(err: &reqwest::Error) -> BackendError {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::tls::is_pin_mismatch(err) {
+        return BackendError::identity_changed();
+    }
+    BackendError::new(describe(err))
+}
+
+/// The browser's pairing: `POST {base}/api/pair` with the code, over the TLS
+/// `fetch` does itself (#197 keeps it; the native [`pair`] runs the PAKE).
+#[cfg(target_arch = "wasm32")]
+pub async fn pair(backend: &CompatibleBackend, code: &str) -> Result<Paired, BackendError> {
+    // Pinned to the key the checked `/health` handshake presented: a key that
+    // changed in between never receives the code (#196).
+    let client = client_for(&backend.url, backend.pin.as_deref())?;
+    let request = client
+        .http()
+        .post(pair_url(&backend.url))
         .timeout(SETTINGS_CALL_TIMEOUT)
         .json(&PairRequest {
             // Owned copy: `PairRequest` is a plain DTO built for serialization.
             code: code.to_string(),
         });
     let granted: PairResponse = send_json(request).await?;
-    Ok(granted.token)
+    Ok(Paired {
+        token: granted.token,
+        // Owned copy: the pairing's result outlives the checked backend.
+        pin: backend.pin.clone(),
+    })
+}
+
+/// Exchange a short-lived pairing code for the backend's long-lived API token.
+/// The one exchange that carries no bearer, since the app has none yet.
+///
+/// The native app runs SPAKE2 on the code through `POST {base}/api/pair/start`
+/// and `/api/pair/finish`, bound to the key its handshake presented, so the
+/// code never travels (#197); the browser posts it to `POST {base}/api/pair`.
+///
+/// It takes the [`CompatibleBackend`] that [`check_backend_protocol`] returns:
+///
+/// ```
+/// # async fn demo() -> Result<(), blue2th_frontend::backend::BackendError> {
+/// let backend = blue2th_frontend::backend::check_backend_protocol("http://pc:8080").await?;
+/// let _paired = blue2th_frontend::backend::pair(&backend, "K7M2QX").await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Pairing with a backend whose wire contract was never checked does not
+/// compile: a bare URL is refused.
+///
+/// ```compile_fail
+/// # async fn demo() -> Result<(), blue2th_frontend::backend::BackendError> {
+/// let _token = blue2th_frontend::backend::pair("http://pc:8080", "K7M2QX").await?;
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn pair(backend: &CompatibleBackend, code: &str) -> Result<Paired, BackendError> {
+    use blue2th_proto::pake;
+
+    // No binding, no exchange: an `https://` backend whose handshake presented
+    // no pin would bind the confirmation to nothing.
+    let binding = binding_for(&backend.url, backend.pin.as_deref())
+        .ok_or_else(|| BackendError::new(NO_PAIRING_BINDING))?;
+    // Pinned to the key the checked `/health` handshake presented: a key that
+    // changed in between never runs the exchange (#196).
+    let client = client_for(&backend.url, backend.pin.as_deref())?;
+    let (half, msg) = pake::ClientHalf::start(code);
+    let request = client
+        .http()
+        .post(api_url(&backend.url, "pair/start"))
+        .timeout(SETTINGS_CALL_TIMEOUT)
+        .json(&PairStartRequest {
+            msg: pake::to_hex(&msg),
+        });
+    let started: PairStartResponse = send_pairing_json(request).await?;
+    let server_msg = pake::from_hex(&started.msg, pake::MESSAGE_LEN)
+        .ok_or_else(BackendError::pairing_refused)?;
+    let key = half
+        .finish(&server_msg)
+        .map_err(|_| BackendError::pairing_refused())?;
+    let request = client
+        .http()
+        .post(api_url(&backend.url, "pair/finish"))
+        .timeout(SETTINGS_CALL_TIMEOUT)
+        .json(&PairFinishRequest {
+            session: started.session,
+            confirm: pake::to_hex(&pake::confirm_a(&key, &binding)),
+        });
+    let finished: PairFinishResponse = send_pairing_json(request).await?;
+    // The token is kept only once the backend proved it ran the exchange on
+    // the same code, over the same key.
+    let confirmed = pake::from_hex(&finished.confirm, pake::CONFIRM_LEN)
+        .is_some_and(|confirm| pake::check_confirm_b(&key, &binding, &confirm));
+    if !confirmed {
+        return Err(BackendError::pairing_refused());
+    }
+    Ok(Paired {
+        token: finished.token,
+        // Owned copy: the pairing's result outlives the checked backend.
+        pin: backend.pin.clone(),
+    })
+}
+
+/// Message carried when the app refuses to run the pairing exchange because
+/// the backend's handshake presented no key to bind it to (#197).
+#[cfg(not(target_arch = "wasm32"))]
+const NO_PAIRING_BINDING: &str = "the backend presented no key to pair with";
+
+/// [`send_json`] for the pairing exchange (#197): a 401 is the pairing
+/// refusal rather than "not paired", a 429 the rate limit.
+#[cfg(not(target_arch = "wasm32"))]
+async fn send_pairing_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, BackendError> {
+    send_json(request).await.map_err(|e| match e.status() {
+        Some(401) => BackendError {
+            status: e.status,
+            ..BackendError::pairing_refused()
+        },
+        Some(429) => BackendError {
+            status: e.status,
+            ..BackendError::pairing_rate_limited()
+        },
+        _ => e,
+    })
+}
+
+/// What the pairing exchange of a backend at `url` is bound to (#197): the
+/// plain-HTTP label over `http://`, the key hash `pin` names over
+/// `https://`, and `None` — run no exchange — for an `https://` backend whose
+/// handshake presented no valid pin. Pure.
+#[cfg(not(target_arch = "wasm32"))]
+fn binding_for(url: &str, pin: Option<&str>) -> Option<blue2th_proto::pake::Binding> {
+    if url.starts_with("http://") {
+        return Some(blue2th_proto::pake::Binding::PlainHttp);
+    }
+    blue2th_proto::pake::Binding::from_pin_hex(pin?)
+}
+
+/// What a pairing yields (#196): the backend's API token, and the pin of the
+/// key its handshakes presented — `None` over plain `http://` and in the
+/// browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paired {
+    /// The long-lived API token.
+    pub token: String,
+    /// The SPKI pin, 64 lower-case hex characters.
+    pub pin: Option<String>,
 }
 
 /// How long a settings-page call waits before giving up.
@@ -264,20 +572,43 @@ const SETTINGS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// compile-time address, no seeded default, not even a localhost fallback, so an
 /// unconfigured app attempts no network call at all.
 ///
-/// Every guarded call goes through this: the token is a *default header* on the
-/// client rather than something each call site remembers to add, so a new call
-/// cannot silently ship unauthenticated.
-fn authed_client() -> Result<(reqwest::Client, String), BackendError> {
-    let (base, token) = authed_base_from(&crate::settings::current())?;
-    let mut headers = reqwest::header::HeaderMap::new();
-    let value = reqwest::header::HeaderValue::from_str(&auth_header_value(&token))
+/// Every guarded call goes through this: the token is added by the client's own
+/// `get` and `post` rather than something each call site remembers to add, so a
+/// new call cannot silently ship unauthenticated.
+fn authed_client() -> Result<(Authed, String), BackendError> {
+    let settings = crate::settings::current();
+    let (base, token) = authed_base_from(&settings)?;
+    let bearer = reqwest::header::HeaderValue::from_str(&auth_header_value(&token))
         .map_err(|_| BackendError::not_paired())?;
-    headers.insert(reqwest::header::AUTHORIZATION, value);
-    let client = reqwest::Client::builder()
-        .default_headers(headers)
-        .build()
-        .map_err(|e| BackendError::new(describe(&e)))?;
-    Ok((client, base))
+    let client = client_for(&base, settings.active_pin().as_deref())?;
+    Ok((Authed { client, bearer }, base))
+}
+
+/// The active backend's client, pinned to its key, and the bearer every
+/// request it builds carries.
+struct Authed {
+    client: BackendClient,
+    bearer: reqwest::header::HeaderValue,
+}
+
+impl Authed {
+    /// `GET url`, with the bearer.
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        // Clone of the header value: each request owns its headers.
+        self.client
+            .http()
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.bearer.clone())
+    }
+
+    /// `POST url`, with the bearer.
+    fn post(&self, url: &str) -> reqwest::RequestBuilder {
+        // Clone of the header value: each request owns its headers.
+        self.client
+            .http()
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, self.bearer.clone())
+    }
 }
 
 /// Send a prepared request and decode its JSON payload.
@@ -289,10 +620,7 @@ fn authed_client() -> Result<(reqwest::Client, String), BackendError> {
 async fn send_json<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> Result<T, BackendError> {
-    let response = request
-        .send()
-        .await
-        .map_err(|e| BackendError::new(describe(&e)))?;
+    let response = request.send().await.map_err(|e| transport_error(&e))?;
     backend_error_message(response)
         .await?
         .json::<T>()
@@ -307,27 +635,28 @@ fn base_url_from(settings: &AppSettings) -> Result<String, BackendError> {
         .ok_or_else(|| BackendError::new(NO_BACKEND_CONFIGURED))
 }
 
-/// Build the `{base}/config` URL, tolerating a trailing slash on the base.
+/// Build the `{base}/api/config` URL, tolerating a trailing slash on the base.
 fn config_url(base: &str) -> String {
-    format!("{}/config", base.trim_end_matches('/'))
+    api_url(base, "config")
 }
 
-/// `POST {base}/config` against an explicit address — push the app's name to the
-/// backend, which adopts it as its Spotify Connect device name.
+/// `POST {base}/api/config` against an explicit address — push a config change to
+/// the backend, which adopts the name as its Spotify Connect device name.
 ///
 /// Addressed explicitly rather than through `backend_base_url()`: the only caller
-/// is [`activate_backend`], which must reach the backend it *just* switched to
-/// even if a concurrent switch has already moved the resolved address on.
+/// is [`sync_config`], which pushes to the entry whose change it confirms, even
+/// if a concurrent switch has already moved the resolved address on.
 ///
 /// The whole config travels as one `ConfigRequest` rather than as a growing list
 /// of positional booleans: two adjacent `bool` parameters would silently swap at
-/// a call site, and the app is the source of truth for every one of them.
+/// a call site.
 async fn set_config_at(
     base: &str,
-    token: Option<&str>,
+    credentials: Option<&Credentials>,
     config: ConfigRequest,
 ) -> Result<ServerConfig, BackendError> {
-    let request = bearing(reqwest::Client::new().post(config_url(base)), token);
+    let (client, token) = explicit_client(base, credentials)?;
+    let request = bearing(client.http().post(config_url(base)), token);
     // Serialized as it came in: rebuilding it field by field here is how a
     // setting added later reaches the wire everywhere but in this one call.
     send_json(request.timeout(SETTINGS_CALL_TIMEOUT).json(&config)).await
@@ -343,6 +672,7 @@ fn config_body(entry: &crate::settings::BackendEntry) -> ConfigRequest {
         name: entry.name.clone(),
         restore_during_playback: entry.restore_during_playback,
         auto_reconnect: entry.auto_reconnect,
+        spotify_volume_lock: None,
     }
 }
 
@@ -359,25 +689,30 @@ fn bearing(request: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::Re
     }
 }
 
-/// `POST {base}/spotify/pause` against an explicit address — used to quieten the
+/// `POST {base}/api/spotify/pause` against an explicit address — used to quieten the
 /// backend being left behind, which is no longer the one the settings resolve to.
 ///
 /// It carries *that* backend's token: the guard applies here like anywhere else,
 /// and the active token now belongs to the backend being switched to.
-async fn pause_at(base: &str, token: Option<&str>) -> Result<(), BackendError> {
-    post_at(base, "spotify/pause", token).await
+async fn pause_at(base: &str, credentials: Option<&Credentials>) -> Result<(), BackendError> {
+    post_at(base, "spotify/pause", credentials).await
 }
 
-/// `POST {base}/{path}` against an explicit address, carrying *that* backend's
+/// `POST {base}/api/{path}` against an explicit address, carrying *that* backend's
 /// token. The body-less counterpart of [`set_config_at`], for the calls aimed at
 /// a backend the app is leaving rather than the one it resolves to.
-async fn post_at(base: &str, path: &str, token: Option<&str>) -> Result<(), BackendError> {
-    let url = format!("{}/{path}", base.trim_end_matches('/'));
-    let response = bearing(reqwest::Client::new().post(&url), token)
+async fn post_at(
+    base: &str,
+    path: &str,
+    credentials: Option<&Credentials>,
+) -> Result<(), BackendError> {
+    let url = api_url(base, path);
+    let (client, token) = explicit_client(base, credentials)?;
+    let response = bearing(client.http().post(&url), token)
         .timeout(SETTINGS_CALL_TIMEOUT)
         .send()
         .await
-        .map_err(|e| BackendError::new(describe(&e)))?;
+        .map_err(|e| transport_error(&e))?;
     backend_error_message(response).await?;
     Ok(())
 }
@@ -394,10 +729,10 @@ async fn post_at(base: &str, path: &str, token: Option<&str>) -> Result<(), Back
 /// Every step is best-effort and independent: a backend that is already down
 /// must not stop the app from letting go of the rest. The last failure is
 /// returned so the page can say something, but none of them is worth undoing.
-async fn release_at(base: &str, token: Option<&str>) -> Result<(), BackendError> {
+async fn release_at(base: &str, credentials: Option<&Credentials>) -> Result<(), BackendError> {
     let mut failure = None;
     for path in ["spotify/pause", "stop", "spotify/stop"] {
-        if let Err(e) = post_at(base, path, token).await {
+        if let Err(e) = post_at(base, path, credentials).await {
             failure = Some(e);
         }
     }
@@ -423,14 +758,14 @@ fn is_last_reference(remaining: &[crate::settings::BackendEntry], base: &str) ->
 /// [`activate_backend`] switches first: a backend that is slow or dead must
 /// never keep the user staring at an entry they have deleted. The remote release
 /// is best-effort on top.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn remove_backend(settings: &mut AppSettings, index: usize) -> Result<(), BackendError> {
     // Captured before the removal: afterwards the entry is gone, and its own
-    // token is the only one that backend will accept.
+    // token is the only one that backend will accept — sent only through its
+    // own pin (#196).
     let released = settings
         .backends
         .get(index)
-        .map(|b| (b.url.clone(), b.token.clone()));
+        .map(|b| (b.url.clone(), credentials_of(b)));
 
     settings
         .remove(index)
@@ -438,39 +773,92 @@ pub async fn remove_backend(settings: &mut AppSettings, index: usize) -> Result<
     // Owned copy: the cache keeps its own settings beyond this borrow.
     crate::settings::set_current(settings.clone());
 
-    let Some((base, token)) = released else {
+    let Some((base, credentials)) = released else {
         return Ok(());
     };
     if !is_last_reference(&settings.backends, &base) {
         return Ok(());
     }
-    release_at(&base, token.as_deref()).await
+    release_at(&base, credentials.as_ref()).await
 }
 
-/// Push the active backend's name to it, best-effort and silent.
+/// `GET {base}/api/config` — the configuration of the active backend of `settings`
+/// (#160): the read half of [`sync_config`].
 ///
-/// The app is the source of truth for that name, but it only reaches the backend
-/// when something sends it: a push that failed while the backend was down, or a
-/// server that restarted since, would otherwise leave the Connect device
-/// advertising a stale name. Called when the backend becomes reachable again, so
-/// a failure here is expected — it will simply be retried on the next transition,
-/// and there is no user action to prompt.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub async fn push_active_name() {
-    let _ = push_active_config().await;
+/// Resolved from the snapshot it is given rather than from the process-wide
+/// cache, like [`set_config_at`]: the answer is adopted into that snapshot's
+/// active entry, so it must come from that entry's backend.
+pub async fn fetch_config(settings: &AppSettings) -> Result<ServerConfig, BackendError> {
+    let (base, token) = authed_base_from(settings)?;
+    let client = client_for(&base, settings.active_pin().as_deref())?;
+    let request = bearing(client.http().get(config_url(&base)), Some(&token));
+    send_json(request.timeout(SETTINGS_CALL_TIMEOUT)).await
 }
 
-/// Push the active backend's whole config (name **and** settings), surfacing the
-/// failure. Used by the settings toggles, where the user is watching and deserves
-/// to be told; `push_active_name` is the same call made silently on reconnection.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub async fn push_active_config() -> Result<(), BackendError> {
-    let settings = crate::settings::current();
-    let Some(entry) = settings.active_backend() else {
-        return Err(BackendError::new(NO_BACKEND_CONFIGURED));
-    };
-    set_config_at(&entry.url, entry.token.as_deref(), config_body(entry)).await?;
+/// Sync the active backend's config, the same rule for every client (#160):
+/// push a change the backend has not acknowledged (`POST /config`) and confirm
+/// it, otherwise read `GET /config` and adopt it. Only `settings` is updated:
+/// writing the process-wide cache — which is what gets persisted — is the
+/// caller's, so it can keep an edit made while this call was out.
+///
+/// A change the backend refused stays pending, so it goes out at the next sync:
+/// what the phone's re-push on every reconnection used to cover, without ever
+/// overwriting what another client set since.
+pub async fn sync_config(settings: &mut AppSettings) -> Result<(), BackendError> {
+    match crate::settings::config_sync(settings) {
+        ConfigSync::Push => {
+            let (base, token) = authed_base_from(settings)?;
+            let credentials = Credentials {
+                token,
+                pin: settings.active_pin(),
+            };
+            let pushed = settings
+                .active_backend()
+                .map(config_body)
+                .ok_or_else(|| BackendError::new(NO_BACKEND_CONFIGURED))?;
+            // Owned copy: the body is consumed by the request, and the
+            // confirmation compares the entry against what was sent.
+            set_config_at(&base, Some(&credentials), pushed.clone()).await?;
+            settings.confirm_config_push(&base, &pushed);
+        },
+        ConfigSync::Read => {
+            let config = fetch_config(settings).await?;
+            crate::settings::adopt_config(settings, &config);
+        },
+    }
     Ok(())
+}
+
+/// Everything the browser's presence post carries (#160), built on the host so
+/// the wasm glue only maps it onto a `fetch` — `reqwest` has no `keepalive` on
+/// wasm, and a post sent from `pagehide` without it dies with the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresencePost {
+    /// `{base}/api/client/presence`.
+    pub url: String,
+    /// The `Authorization` header value: `Bearer <token>`.
+    pub authorization: String,
+    /// The JSON body, a [`PresenceRequest`].
+    pub body: String,
+    /// Whether `fetch` is asked to outlive the page (`keepalive: true`).
+    pub keepalive: bool,
+}
+
+/// The presence post for `presence` against the active backend of `settings`.
+/// Pure. Fails like every guarded call: no backend configured, or not paired.
+pub fn browser_presence_post(
+    settings: &AppSettings,
+    presence: ClientPresence,
+) -> Result<PresencePost, BackendError> {
+    let (base, token) = authed_base_from(settings)?;
+    let body = serde_json::to_string(&PresenceRequest { presence })
+        .map_err(|e| BackendError::new(e.to_string()))?;
+    Ok(PresencePost {
+        url: api_url(&base, "client/presence"),
+        authorization: auth_header_value(&token),
+        body,
+        keepalive: true,
+    })
 }
 
 /// Whether the backend at `previous` is really being left behind by a switch to
@@ -481,13 +869,13 @@ fn is_left_behind(previous: &str, next: Option<&str>) -> bool {
 }
 
 /// Switch the active backend: pause the previous one (best-effort), repoint the
-/// app, and push the new backend's name to it.
+/// app, and sync the new backend's config (#160): push a change the app holds
+/// unsent, otherwise read and adopt what the backend has.
 ///
 /// The settings page and the status-encart quick switch must both go through
 /// this, so the two ways to switch cannot drift apart. The local switch always
 /// happens: a failure talking to either backend is surfaced, never blocking —
 /// the app must never be stuck on a dead backend.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn activate_backend(
     settings: &mut AppSettings,
     index: usize,
@@ -497,7 +885,7 @@ pub async fn activate_backend(
     // token, which the switch is about to stop being the active one.
     let previous = settings
         .active_backend()
-        .map(|b| (b.url.clone(), b.token.clone()));
+        .map(|b| (b.url.clone(), credentials_of(b)));
 
     // Switch locally first, and persist: a slow or dead backend must never hold
     // the app on a target the user has left.
@@ -507,26 +895,27 @@ pub async fn activate_backend(
     // Owned copy: the cache keeps its own settings beyond this borrow.
     crate::settings::set_current(settings.clone());
 
-    // Owned copy: the borrow of `settings` must not survive the awaits below,
-    // and the address is the one to push to whatever the cache does meanwhile.
-    let target = settings
-        .active_backend()
-        .map(|b| (b.url.clone(), b.token.clone(), config_body(b)));
+    let arriving = settings.active_url();
 
     // Both remote steps are best-effort and independent; the last failure is
     // surfaced so the toast says something, but neither undoes the switch.
     let mut failure = None;
-    if let Some((base, token)) = previous {
-        if is_left_behind(&base, target.as_ref().map(|(url, ..)| url.as_str())) {
-            if let Err(e) = pause_at(&base, token.as_deref()).await {
+    if let Some((base, credentials)) = previous {
+        if is_left_behind(&base, arriving.as_deref()) {
+            if let Err(e) = pause_at(&base, credentials.as_ref()).await {
                 failure = Some(e);
             }
         }
     }
-    if let Some((base, token, config)) = target {
-        if let Err(e) = set_config_at(&base, token.as_deref(), config).await {
+    // Synced rather than pushed: switching to a backend the app holds nothing
+    // unsent for must not re-impose a stale copy over another client's change.
+    if arriving.is_some() {
+        if let Err(e) = sync_config(settings).await {
             failure = Some(e);
         }
+        // Owned copy: persisted, or a restart would push again a change the
+        // backend has acknowledged, over whatever another client set since.
+        crate::settings::set_current(settings.clone());
     }
     match failure {
         Some(e) => Err(e),
@@ -535,13 +924,15 @@ pub async fn activate_backend(
 }
 
 /// `GET {base}/health` against an explicit address — the settings page's `Test`
-/// action, which pings a backend that is not (yet) the active one.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub async fn test_backend(url: &str) -> Result<HealthStatus, BackendError> {
+/// action, which pings a backend that is not (yet) the active one, through the
+/// entry's `pin` (#196). It sends no token.
+pub async fn test_backend(url: &str, pin: Option<&str>) -> Result<HealthStatus, BackendError> {
+    let client = client_for(url, pin)?;
     // Bounded: a typo'd address that drops packets would otherwise leave the
     // `Test` button waiting forever with no answer either way.
     send_json(
-        reqwest::Client::new()
+        client
+            .http()
             .get(health_url(url))
             .timeout(SETTINGS_CALL_TIMEOUT),
     )
@@ -558,18 +949,50 @@ fn health_url(base: &str) -> String {
 /// this one is not localised: the UI reads the typed variant, not this text.
 pub const PROTOCOL_MISMATCH: &str = "incompatible backend";
 
+/// A backend whose wire contract this app speaks, as [`check_backend_protocol`]
+/// found it at `url`.
+///
+/// Only that check builds one — the field is private — so [`pair`] cannot run
+/// against a backend nobody checked, nor against another URL than the checked one.
+///
+/// ```compile_fail
+/// let _ = blue2th_frontend::backend::CompatibleBackend {
+///     url: "http://pc:8080".to_string(),
+/// };
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompatibleBackend {
+    url: String,
+    /// The pin of the key the `/health` handshake presented (#196): `None`
+    /// over plain `http://` and in the browser.
+    pin: Option<String>,
+}
+
 /// Probe `GET {url}/health` and check the wire contract this app speaks against
 /// the range the backend announces.
 ///
-/// Runs before pairing and on every health poll: the phone and the PC are
-/// updated by hand at different times, so a version gap is the normal state
-/// between two updates.
-pub async fn check_backend_protocol(url: &str) -> Result<(), BackendError> {
+/// Runs before pairing: the phone and the PC are updated by hand at different
+/// times, so a version gap is the normal state between two updates, and a token
+/// minted against a backend the app cannot talk to would be useless.
+pub async fn check_backend_protocol(url: &str) -> Result<CompatibleBackend, BackendError> {
     // An unreachable backend surfaces its transport error untouched: "cannot
     // reach" must never read as "incompatible".
-    let health = test_backend(url).await?;
+    // Unpinned: this is the first handshake of a pairing, whose key is the one
+    // trusted from now on (#196).
+    let client = client_for(url, None)?;
+    let health: HealthStatus = send_json(
+        client
+            .http()
+            .get(health_url(url))
+            .timeout(SETTINGS_CALL_TIMEOUT),
+    )
+    .await?;
     blue2th_proto::check_protocol(&health, blue2th_proto::PROTOCOL_VERSION)
-        .map_err(BackendError::protocol)
+        .map_err(BackendError::protocol)?;
+    Ok(CompatibleBackend {
+        url: url.to_owned(),
+        pin: presented_pin(&client),
+    })
 }
 
 /// Flatten a `reqwest::Error` and its source chain into one string, so the
@@ -593,30 +1016,60 @@ fn describe(err: &reqwest::Error) -> String {
 /// open on the backend precisely so an app holding no (or a stale) token can
 /// still tell "not paired" from "unreachable". Requiring a bearer here would
 /// paint an alive-but-unpaired backend as offline — the exact confusion the open
-/// probe exists to prevent. The bearer is still sent when there is one, so the
-/// request is identical for a paired app.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// probe exists to prevent. The bearer is still sent when the entry is paired,
+/// so the request is identical for a paired app — and only then: an `https://`
+/// entry with no valid pin is probed unpinned, and its token stays home (#196).
 pub async fn ping_backend() -> Result<HealthStatus, BackendError> {
     let settings = crate::settings::current();
     let base = base_url_from(&settings)?;
-    let mut request = reqwest::Client::new().get(health_url(&base));
-    if let Some(token) = settings.active_token() {
-        request = request.header(reqwest::header::AUTHORIZATION, auth_header_value(&token));
-    }
-    send_json(request).await
+    let entry = settings.active_backend();
+    let client = client_for(&base, entry.and_then(|b| b.pin.as_deref()))?;
+    let token = entry.and_then(bearer_of);
+    send_json(bearing(
+        client.http().get(health_url(&base)),
+        token.as_deref(),
+    ))
+    .await
 }
 
-/// Run a backend scan: consume the `/scan` SSE feed for `SCAN_WINDOW`, collecting
+/// What one `/health` probe says about the active backend (#196), as the
+/// probe loop folds it into the status dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeVerdict {
+    /// The probe answered: the backend is reachable.
+    pub reachable: bool,
+    /// The wire contract it announced, when this app does not speak it.
+    pub mismatch: Option<ProtocolMismatch>,
+    /// Its handshake presented a key other than the pinned one.
+    pub identity_changed: bool,
+}
+
+/// Read one probe's outcome. Pure.
+pub fn probe_verdict(probe: &Result<HealthStatus, BackendError>) -> ProbeVerdict {
+    match probe {
+        Ok(health) => ProbeVerdict {
+            reachable: true,
+            mismatch: blue2th_proto::check_protocol(health, blue2th_proto::PROTOCOL_VERSION).err(),
+            identity_changed: false,
+        },
+        Err(e) => ProbeVerdict {
+            reachable: false,
+            mismatch: None,
+            identity_changed: e.is_identity_changed(),
+        },
+    }
+}
+
+/// Run a backend scan: consume the `/api/scan` SSE feed for `SCAN_WINDOW`, collecting
 /// each discovered device (deduplicated by address).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn scan_devices() -> Result<Vec<DeviceInfo>, BackendError> {
     let (client, base) = authed_client()?;
-    let url = format!("{}/scan", base.trim_end_matches('/'));
+    let url = api_url(&base, "scan");
     let response = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| BackendError::new(describe(&e)))?;
+        .map_err(|e| transport_error(&e))?;
     // Typed rather than `error_for_status`: the caller's reconnect loop must be
     // able to stop on a 401 instead of retrying a revoked token forever.
     let response = backend_error_message(response).await?;
@@ -627,7 +1080,7 @@ pub async fn scan_devices() -> Result<Vec<DeviceInfo>, BackendError> {
 
     let collect = async {
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| BackendError::new(describe(&e)))?;
+            let chunk = chunk.map_err(|e| transport_error(&e))?;
             buffer.push_str(&String::from_utf8_lossy(&chunk));
             // SSE events are separated by a blank line.
             while let Some(pos) = buffer.find("\n\n") {
@@ -645,13 +1098,12 @@ pub async fn scan_devices() -> Result<Vec<DeviceInfo>, BackendError> {
     };
 
     // Stop after the window even if the server keeps the stream open.
-    let _ = tokio::time::timeout(SCAN_WINDOW, collect).await;
+    let _ = crate::timer::timeout(SCAN_WINDOW, collect).await;
     Ok(found)
 }
 
-/// `POST {base}/devices/{address}/connect` — pair/trust/connect on the backend,
+/// `POST {base}/api/devices/{address}/connect` — pair/trust/connect on the backend,
 /// returning the device's updated state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn connect_device(address: &str) -> Result<DeviceInfo, BackendError> {
     // The one place a 409 means "the speaker refused the bond": on every other
     // route it keeps saying what the backend meant by it.
@@ -660,165 +1112,149 @@ pub async fn connect_device(address: &str) -> Result<DeviceInfo, BackendError> {
         .map_err(BackendError::pairing_failure_if_conflict)
 }
 
-/// `POST {base}/devices/{address}/disconnect` — disconnect on the backend,
+/// `POST {base}/api/devices/{address}/disconnect` — disconnect on the backend,
 /// returning the device's updated state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn disconnect_device(address: &str) -> Result<DeviceInfo, BackendError> {
     post_device_action(address, "disconnect").await
 }
 
-/// POST `{base}/devices/{address}/{action}` and decode the updated `DeviceInfo`.
+/// POST `{base}/api/devices/{address}/{action}` and decode the updated `DeviceInfo`.
 async fn post_device_action(address: &str, action: &str) -> Result<DeviceInfo, BackendError> {
     let (client, base) = authed_client()?;
-    let url = format!("{}/devices/{address}/{action}", base.trim_end_matches('/'));
+    let url = api_url(&base, &format!("devices/{address}/{action}"));
     send_json(client.post(&url)).await
 }
 
-/// `GET {base}/devices` — the backend's paired devices and their current state.
+/// `GET {base}/api/devices` — the backend's paired devices and their current state.
 /// Used by the periodic poll to refresh `connected`/`rssi` without re-scanning.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn fetch_devices() -> Result<Vec<DeviceInfo>, BackendError> {
     let (client, base) = authed_client()?;
-    let url = format!("{}/devices", base.trim_end_matches('/'));
+    let url = api_url(&base, "devices");
     send_json(client.get(&url)).await
 }
 
-/// `POST {base}/play` — start (or resume) playback on the backend, returning the
+/// `POST {base}/api/play` — start (or resume) playback on the backend, returning the
 /// new playback state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn play() -> Result<PlaybackState, BackendError> {
     post_transport("play").await
 }
 
-/// `POST {base}/pause` — pause playback, returning the new state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// `POST {base}/api/pause` — pause playback, returning the new state.
 pub async fn pause() -> Result<PlaybackState, BackendError> {
     post_transport("pause").await
 }
 
-/// `POST {base}/stop` — stop playback, returning the new state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// `POST {base}/api/stop` — stop playback, returning the new state.
 pub async fn stop() -> Result<PlaybackState, BackendError> {
     post_transport("stop").await
 }
 
-/// `GET {base}/playback` — the backend's current playback state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// `GET {base}/api/playback` — the backend's current playback state.
 pub async fn playback_state() -> Result<PlaybackState, BackendError> {
     let (client, base) = authed_client()?;
-    let url = format!("{}/playback", base.trim_end_matches('/'));
+    let url = api_url(&base, "playback");
     send_json(client.get(&url)).await
 }
 
-/// `POST {base}/volume` — set the connected speaker's PipeWire sink volume
+/// `POST {base}/api/volume` — set the connected speaker's PipeWire sink volume
 /// (clamped server-side to `0.0..=1.0`), returning the new state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn set_volume(level: f32) -> Result<PlaybackState, BackendError> {
     let (client, base) = authed_client()?;
-    let url = format!("{}/volume", base.trim_end_matches('/'));
+    let url = api_url(&base, "volume");
     send_json(client.post(&url).json(&VolumeRequest { level })).await
 }
 
-/// POST `{base}/{action}` (no body) and decode the updated `PlaybackState`.
+/// POST `{base}/api/{action}` (no body) and decode the updated `PlaybackState`.
 async fn post_transport(action: &str) -> Result<PlaybackState, BackendError> {
     let (client, base) = authed_client()?;
-    let url = format!("{}/{action}", base.trim_end_matches('/'));
+    let url = api_url(&base, action);
     send_json(client.post(&url)).await
 }
 
-/// Build the `{base}/devices/{address}/{action}` URL for a target action
+/// Build the `{base}/api/devices/{address}/{action}` URL for a target action
 /// (`select`/`deselect`/`offset`), tolerating a trailing slash on the base.
 fn device_action_url(base: &str, address: &str, action: &str) -> String {
-    format!("{}/devices/{address}/{action}", base.trim_end_matches('/'))
+    api_url(base, &format!("devices/{address}/{action}"))
 }
 
-/// Build the `{base}/targets` URL, tolerating a trailing slash on the base.
+/// Build the `{base}/api/targets` URL, tolerating a trailing slash on the base.
 fn targets_url(base: &str) -> String {
-    format!("{}/targets", base.trim_end_matches('/'))
+    api_url(base, "targets")
 }
 
-/// `POST {base}/devices/{address}/select` — select a connected speaker as a
+/// `POST {base}/api/devices/{address}/select` — select a connected speaker as a
 /// playback target, returning the updated selection state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn select_target(address: &str) -> Result<TargetsState, BackendError> {
     let (client, base) = authed_client()?;
     let url = device_action_url(&base, address, "select");
     send_json(client.post(&url)).await
 }
 
-/// `POST {base}/devices/{address}/deselect` — drop a speaker from the playback
+/// `POST {base}/api/devices/{address}/deselect` — drop a speaker from the playback
 /// target selection, returning the updated selection state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn deselect_target(address: &str) -> Result<TargetsState, BackendError> {
     let (client, base) = authed_client()?;
     let url = device_action_url(&base, address, "deselect");
     send_json(client.post(&url)).await
 }
 
-/// `POST {base}/devices/{address}/offset` — set a target speaker's latency offset
+/// `POST {base}/api/devices/{address}/offset` — set a target speaker's latency offset
 /// (clamped server-side to `0..=750` ms), returning the updated selection state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn set_offset(address: &str, offset_ms: u32) -> Result<TargetsState, BackendError> {
     let (client, base) = authed_client()?;
     let url = device_action_url(&base, address, "offset");
     send_json(client.post(&url).json(&OffsetRequest { offset_ms })).await
 }
 
-/// `GET {base}/targets` — the backend's current playback-target selection,
+/// `GET {base}/api/targets` — the backend's current playback-target selection,
 /// per-speaker offsets and routing mode.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn fetch_targets() -> Result<TargetsState, BackendError> {
     let (client, base) = authed_client()?;
     let url = targets_url(&base);
     send_json(client.get(&url)).await
 }
 
-/// Build the `{base}/spotify/{action}` URL for a Spotify backend action
+/// Build the `{base}/api/spotify/{action}` URL for a Spotify backend action
 /// (`start`/`stop`/`status`), tolerating a trailing slash on the base.
 fn spotify_url(base: &str, action: &str) -> String {
-    format!("{}/spotify/{action}", base.trim_end_matches('/'))
+    api_url(base, &format!("spotify/{action}"))
 }
 
-/// `POST {base}/spotify/start` — activate the Spotify source backend (spawn the
+/// `POST {base}/api/spotify/start` — activate the Spotify source backend (spawn the
 /// `librespot` Connect device), returning its new state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn start_spotify() -> Result<SpotifyState, BackendError> {
     post_spotify("start").await
 }
 
-/// `POST {base}/spotify/stop` — deactivate the Spotify source backend (kill the
+/// `POST {base}/api/spotify/stop` — deactivate the Spotify source backend (kill the
 /// subprocess), returning its new state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn stop_spotify() -> Result<SpotifyState, BackendError> {
     post_spotify("stop").await
 }
 
-/// `GET {base}/spotify/status` — the Spotify backend's current state.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// `GET {base}/api/spotify/status` — the Spotify backend's current state.
 pub async fn spotify_status() -> Result<SpotifyState, BackendError> {
     let (client, base) = authed_client()?;
     let url = spotify_url(&base, "status");
     send_json(client.get(&url)).await
 }
 
-/// POST `{base}/spotify/{action}` (no body) and decode the updated `SpotifyState`.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// POST `{base}/api/spotify/{action}` (no body) and decode the updated `SpotifyState`.
 async fn post_spotify(action: &str) -> Result<SpotifyState, BackendError> {
     let (client, base) = authed_client()?;
     let url = spotify_url(&base, action);
     send_json(client.post(&url)).await
 }
 
-/// Build the `{base}/spotify/now-playing` SSE URL, tolerating a trailing slash.
+/// Build the `{base}/api/spotify/now-playing` SSE URL, tolerating a trailing slash.
 fn now_playing_url(base: &str) -> String {
-    format!("{}/spotify/now-playing", base.trim_end_matches('/'))
+    api_url(base, "spotify/now-playing")
 }
 
 /// Surface the backend's own message for a failed response. `AppError` replies
 /// with a plain-text body ("Spotify client id not configured — …", "start the
 /// Spotify backend first"), which `error_for_status` would throw away, leaving
 /// the user with a bare "503 Service Unavailable" on the phone.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 async fn backend_error_message(
     response: reqwest::Response,
 ) -> Result<reqwest::Response, BackendError> {
@@ -830,16 +1266,15 @@ async fn backend_error_message(
     Err(backend_error_for(status.as_u16(), &body))
 }
 
-/// `GET {base}/spotify/auth/url` — ask the backend for a Spotify authorize URL
+/// `GET {base}/api/spotify/auth/url` — ask the backend for a Spotify authorize URL
 /// (PKCE) and the CSRF `state` to echo back on callback.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn spotify_auth_url() -> Result<AuthUrlResponse, BackendError> {
     let (client, base) = authed_client()?;
     let url = spotify_url(&base, "auth/url");
     send_json(client.get(&url)).await
 }
 
-/// `POST {base}/spotify/auth/callback` — hand the backend the authorization
+/// `POST {base}/api/spotify/auth/callback` — hand the backend the authorization
 /// `code` (and CSRF `state`) captured from the custom-scheme redirect.
 ///
 /// Invoked from the root deep-link poll in `App`, which consumes the
@@ -859,30 +1294,29 @@ pub async fn spotify_auth_callback(
     .await
 }
 
-/// `GET {base}/spotify/auth/status` — the current auth state (Connected/Disconnected).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// `GET {base}/api/spotify/auth/status` — the current auth state (Connected/Disconnected).
 pub async fn spotify_auth_status() -> Result<SpotifyAuthState, BackendError> {
     let (client, base) = authed_client()?;
     let url = spotify_url(&base, "auth/status");
     send_json(client.get(&url)).await
 }
 
-/// `POST {base}/client/presence` — tell the backend whether the app is on screen,
+/// `POST {base}/api/client/presence` — tell the backend whether the app is on screen,
 /// backgrounded or closing.
 ///
 /// The backend cannot infer this: Android freezes a backgrounded app, so its
 /// dropped SSE feed looks exactly like a phone that is gone. Reporting keeps a
 /// background listening session alive and pauses at once on a real exit.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg(target_os = "android")]
 pub async fn report_presence(presence: ClientPresence) -> Result<(), BackendError> {
     let (client, base) = authed_client()?;
-    let url = format!("{}/client/presence", base.trim_end_matches('/'));
+    let url = api_url(&base, "client/presence");
     let response = client
         .post(&url)
         .json(&PresenceRequest { presence })
         .send()
         .await
-        .map_err(|e| BackendError::new(describe(&e)))?;
+        .map_err(|e| transport_error(&e))?;
     backend_error_message(response).await?;
     Ok(())
 }
@@ -902,7 +1336,7 @@ pub enum SpotifyAction {
 }
 
 impl SpotifyAction {
-    /// The `/spotify/{…}` path segment this action posts to.
+    /// The `/api/spotify/{…}` path segment this action posts to.
     fn path(self) -> &'static str {
         match self {
             SpotifyAction::Previous => "previous",
@@ -913,15 +1347,14 @@ impl SpotifyAction {
     }
 }
 
-/// `POST {base}/spotify/{action}` — drive playback through the Web API, which the
+/// `POST {base}/api/spotify/{action}` — drive playback through the Web API, which the
 /// server applies to the `blue2th-PC` Connect device.
 pub async fn spotify_transport(action: SpotifyAction) -> Result<(), BackendError> {
     post_spotify_transport(action.path()).await
 }
 
-/// POST `{base}/spotify/{action}` (no body) for a transport action; the backend
+/// POST `{base}/api/spotify/{action}` (no body) for a transport action; the backend
 /// replies 204 (no content) on success, so no body is decoded.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 async fn post_spotify_transport(action: &str) -> Result<(), BackendError> {
     let (client, base) = authed_client()?;
     let url = spotify_url(&base, action);
@@ -929,15 +1362,14 @@ async fn post_spotify_transport(action: &str) -> Result<(), BackendError> {
         .post(&url)
         .send()
         .await
-        .map_err(|e| BackendError::new(describe(&e)))?;
+        .map_err(|e| transport_error(&e))?;
     backend_error_message(response).await?;
     Ok(())
 }
 
-/// Subscribe to the `{base}/spotify/now-playing` SSE feed, invoking `on_event`
+/// Subscribe to the `{base}/api/spotify/now-playing` SSE feed, invoking `on_event`
 /// for each `now-playing` snapshot until the stream ends or the caller drops the
 /// future. Errors talking to the backend are surfaced to the caller.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub async fn subscribe_now_playing<F>(mut on_event: F) -> Result<(), BackendError>
 where
     F: FnMut(NowPlaying),
@@ -948,7 +1380,7 @@ where
         .get(&url)
         .send()
         .await
-        .map_err(|e| BackendError::new(describe(&e)))?;
+        .map_err(|e| transport_error(&e))?;
     // Typed rather than `error_for_status`: the caller's reconnect loop must be
     // able to stop on a 401 instead of retrying a revoked token forever.
     let response = backend_error_message(response).await?;
@@ -956,7 +1388,7 @@ where
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| BackendError::new(describe(&e)))?;
+        let chunk = chunk.map_err(|e| transport_error(&e))?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
         // SSE events are separated by a blank line.
         while let Some(pos) = buffer.find("\n\n") {
@@ -1008,1392 +1440,12 @@ fn sse_device_payload(block: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The settings cache is process-wide, so a test that replaces it and one
-    /// that asserts "nothing is configured" cannot run at the same time: the
-    /// first one's active backend leaks into the second one's assertion. Tests
-    /// touching the cache take this lock and leave it empty behind them.
-    /// Async-aware on purpose: these tests hold the guard across `await`s, which
-    /// a `std::sync::Mutex` must never do.
-    static SETTINGS_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    #[test]
-    fn test_health_url_appends_path() {
-        assert_eq!(
-            health_url("http://10.0.0.5:4000"),
-            "http://10.0.0.5:4000/health"
-        );
-    }
-
-    #[test]
-    fn test_health_url_tolerates_trailing_slash() {
-        assert_eq!(
-            health_url("http://10.0.0.5:4000/"),
-            "http://10.0.0.5:4000/health"
-        );
-    }
-
-    /// Settings holding a single active backend at `url`.
-    fn active_at(url: &str) -> AppSettings {
-        let mut settings = AppSettings::default();
-        settings.add("Salon", url).expect("add the test backend");
-        settings.activate(0).expect("activate the test backend");
-        settings
-    }
-
-    // Criterion (phase 6.2): `backend_base_url()` resolves at runtime from the
-    // settings — the active entry's URL, with no compile-time value involved.
-    #[test]
-    fn test_base_url_from_settings_returns_the_active_backend_url() {
-        let settings = active_at("http://192.168.1.107:4000");
-        assert_eq!(
-            base_url_from(&settings).map_err(|e| e.to_string()),
-            Ok("http://192.168.1.107:4000".to_string())
-        );
-    }
-
-    // Criterion (phase 6.2): with nothing configured the lookup fails fast with a
-    // "no backend configured" error — there is no fallback address, not even
-    // localhost, so no request can be built at all.
-    #[test]
-    fn test_base_url_from_settings_without_a_backend_is_an_error() {
-        let error = base_url_from(&AppSettings::default())
-            .expect_err("an unconfigured app must have no address");
-        assert!(
-            error.to_string().contains(NO_BACKEND_CONFIGURED),
-            "the error must name the missing configuration, got {error}"
-        );
-    }
-
-    // Criterion (phase 6.2): a configured but inactive backend is still no
-    // address — the app only knows the backend the user activated.
-    #[test]
-    fn test_base_url_from_settings_without_an_active_backend_is_an_error() {
-        let mut settings = AppSettings::default();
-        settings
-            .add("Salon", "http://192.168.1.107:4000")
-            .expect("add a backend without activating it");
-        assert!(base_url_from(&settings).is_err());
-    }
-
-    // Criterion (phase 6.2): every `backend.rs` call goes through the runtime
-    // lookup — with nothing configured a call fails fast with the "no backend
-    // configured" error rather than performing a request (and timing out).
-    #[tokio::test]
-    async fn test_ping_backend_without_a_configured_backend_fails_fast() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        crate::settings::set_current(AppSettings::default());
-
-        let started = std::time::Instant::now();
-        let error = ping_backend()
-            .await
-            .expect_err("an unconfigured app must not reach any backend");
-        assert!(
-            error.to_string().contains(NO_BACKEND_CONFIGURED),
-            "expected a configuration error, got {error}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "no request may be attempted, so the call must return immediately"
-        );
-    }
-
-    // Criterion (phase 6.2): the app pushes the name over `POST /config` — the
-    // client builds the `/config` URL, tolerating a trailing slash on the base.
-    #[test]
-    fn test_config_url_appends_path() {
-        assert_eq!(
-            config_url("http://10.0.0.5:4000"),
-            "http://10.0.0.5:4000/config"
-        );
-        assert_eq!(
-            config_url("http://10.0.0.5:4000/"),
-            "http://10.0.0.5:4000/config"
-        );
-    }
-
-    // Criterion (phase 6.2): switching backends repoints the app even when the
-    // name push fails (the new backend is unreachable) and even when pausing the
-    // previous one fails — often *why* the user is switching. The failure is
-    // surfaced, never blocking: the app must never be stuck on a dead backend.
-    #[tokio::test]
-    async fn test_activate_backend_switches_locally_even_when_the_push_fails() {
-        let _guard = SETTINGS_GUARD.lock().await;
-
-        let mut settings = AppSettings::default();
-        // Port 1 is never listening: both the pause and the push are refused.
-        settings
-            .add("Salon", "http://127.0.0.1:1")
-            .expect("add Salon");
-        settings
-            .add("Bureau", "http://127.0.0.1:2")
-            .expect("add Bureau");
-        settings.activate(0).expect("start on Salon");
-
-        let outcome = activate_backend(&mut settings, 1).await;
-        assert!(
-            outcome.is_err(),
-            "an unreachable backend must surface the failure to the toast"
-        );
-        assert_eq!(
-            settings.active_backend().map(|b| b.name.as_str()),
-            Some("Bureau"),
-            "the switch must still happen locally"
-        );
-
-        // Leave the process-wide cache as we found it, as the guard's contract says.
-        crate::settings::set_current(AppSettings::default());
-    }
-
-    // ---- phase 6.3: the config push carries the restore setting ----
-
-    /// Extract the body of a raw HTTP request, once it has fully arrived.
-    /// `None` means "keep reading". Fallible rather than asserting: `clippy`'s
-    /// `allow-expect-in-tests` does not excuse a helper from panicking, and the
-    /// test function is the right place to fail.
-    fn request_body(raw: &[u8]) -> Option<String> {
-        let text = String::from_utf8_lossy(raw).to_string();
-        let (head, body) = text.split_once("\r\n\r\n")?;
-        let length: usize = head.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse().ok())
-                .flatten()
-        })?;
-        (body.len() >= length).then(|| body[..length].to_string())
-    }
-
-    /// Run one `set_config_at` against a throwaway loopback listener and return
-    /// the JSON body it pushed. No real backend, no hardware: the point is what
-    /// goes on the wire.
-    async fn captured_config_push(
-        name: &str,
-        restore_during_playback: bool,
-        auto_reconnect: bool,
-    ) -> Result<serde_json::Value, String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("bind the test listener: {e}"))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("read the test listener address: {e}"))?;
-
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| format!("accept: {e}"))?;
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 1024];
-            let body = loop {
-                match request_body(&raw) {
-                    Some(body) => break body,
-                    None => {
-                        let read = stream
-                            .read(&mut chunk)
-                            .await
-                            .map_err(|e| format!("read the request: {e}"))?;
-                        if read == 0 {
-                            return Err("the client closed before sending a body".to_string());
-                        }
-                        raw.extend_from_slice(&chunk[..read]);
-                    },
-                }
-            };
-            // A well-formed `ServerConfig` so the client's decode step succeeds.
-            let payload =
-                r#"{"name":"Salon","restore_during_playback":true,"auto_reconnect":true}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{payload}",
-                payload.len()
-            );
-            stream
-                .write_all(response.as_bytes())
-                .await
-                .map_err(|e| format!("write the response: {e}"))?;
-            let _ = stream.flush().await;
-            Ok::<String, String>(body)
-        });
-
-        let base = format!("http://{addr}");
-        // No token: this fixture reads the *body* the push sends, and the canned
-        // listener answers whatever the header says.
-        let pushed = set_config_at(
-            &base,
-            None,
-            ConfigRequest {
-                // Owned copy: `ConfigRequest` is a plain DTO built for serialization.
-                name: name.to_string(),
-                restore_during_playback,
-                auto_reconnect,
-            },
-        )
-        .await;
-        let body = server
-            .await
-            .map_err(|e| format!("join the test listener: {e}"))??;
-        pushed.map_err(|e| format!("set_config_at: {e}"))?;
-        serde_json::from_str(&body).map_err(|e| format!("parse the pushed body ({body}): {e}"))
-    }
-
-    // Criterion (phase 6.3): the config push carries the flag — `POST /config`
-    // sends `restore_during_playback` next to the name, in both states.
-    #[tokio::test]
-    async fn test_config_push_carries_the_restore_flag() {
-        let pushed = captured_config_push("Salon", true, true)
-            .await
-            .expect("push the config with the flag on");
-        assert_eq!(pushed.get("name").and_then(|v| v.as_str()), Some("Salon"));
-        assert_eq!(
-            pushed
-                .get("restore_during_playback")
-                .and_then(serde_json::Value::as_bool),
-            Some(true),
-            "the pushed body must carry the caller's flag, got {pushed}"
-        );
-
-        let pushed = captured_config_push("Salon", false, true)
-            .await
-            .expect("push the config with the flag off");
-        assert_eq!(
-            pushed
-                .get("restore_during_playback")
-                .and_then(serde_json::Value::as_bool),
-            Some(false),
-            "turning the setting off must reach the backend, got {pushed}"
-        );
-    }
-
-    // Criterion (phase 6.5): `set_config_at` puts `auto_reconnect` in the pushed
-    // body, in both states — the toggle has to reach the backend to mean anything.
-    #[tokio::test]
-    async fn test_config_push_carries_the_auto_reconnect_flag() {
-        let pushed = captured_config_push("Salon", true, true)
-            .await
-            .expect("push the config with auto-reconnect on");
-        assert_eq!(pushed.get("name").and_then(|v| v.as_str()), Some("Salon"));
-        assert_eq!(
-            pushed
-                .get("auto_reconnect")
-                .and_then(serde_json::Value::as_bool),
-            Some(true),
-            "the pushed body must carry the caller's flag, got {pushed}"
-        );
-
-        let pushed = captured_config_push("Salon", true, false)
-            .await
-            .expect("push the config with auto-reconnect off");
-        assert_eq!(
-            pushed
-                .get("auto_reconnect")
-                .and_then(serde_json::Value::as_bool),
-            Some(false),
-            "turning the setting off must reach the backend, got {pushed}"
-        );
-        assert_eq!(
-            pushed
-                .get("restore_during_playback")
-                .and_then(serde_json::Value::as_bool),
-            Some(true),
-            "the phase 6.3 flag must keep its own value, got {pushed}"
-        );
-    }
-
-    // Criterion (phase 6.2): switching backends quietens the one being left
-    // behind — a different address than the newly active one.
-    #[test]
-    fn test_is_left_behind_is_true_for_another_backend() {
-        assert!(is_left_behind(
-            "http://127.0.0.1:1",
-            Some("http://127.0.0.1:2")
-        ));
-    }
-
-    // Criterion (phase 6.2): re-activating the backend already in use must not
-    // pause it — that would stop the playback the user just asked to keep.
-    #[test]
-    fn test_is_left_behind_is_false_for_the_same_backend() {
-        assert!(!is_left_behind(
-            "http://127.0.0.1:1",
-            Some("http://127.0.0.1:1")
-        ));
-    }
-
-    // Criterion (phase 6.2): with no backend left active (the switch target
-    // vanished), the previous one is still quietened rather than left playing.
-    #[test]
-    fn test_is_left_behind_is_true_when_nothing_is_active() {
-        assert!(is_left_behind("http://127.0.0.1:1", None));
-    }
-
-    /// One entry at `url`, named `name`. Built by hand: a fixture must not
-    /// depend on the settings functions under test elsewhere.
-    fn entry(name: &str, url: &str) -> crate::settings::BackendEntry {
-        crate::settings::BackendEntry {
-            name: name.to_string(),
-            url: url.to_string(),
-            restore_during_playback: true,
-            auto_reconnect: true,
-            token: None,
-            pairing: crate::settings::PairingMethod::Code,
-            id: None,
-        }
-    }
-
-    // Criterion: deleting the last entry pointing at a machine releases it —
-    // otherwise the PC keeps streaming with nothing left in the app to stop it.
-    #[test]
-    fn test_is_last_reference_is_true_when_nothing_points_at_it_any_more() {
-        let remaining = vec![entry("Bureau", "http://127.0.0.1:2")];
-        assert!(is_last_reference(&remaining, "http://127.0.0.1:1"));
-        assert!(is_last_reference(&[], "http://127.0.0.1:1"));
-    }
-
-    // Criterion (non-nominal): only *names* are unique, so two entries may carry
-    // the same address. Deleting one label must not silence a machine the app
-    // still drives through the other.
-    #[test]
-    fn test_is_last_reference_is_false_while_another_entry_shares_the_address() {
-        let remaining = vec![
-            entry("Bureau", "http://127.0.0.1:2"),
-            entry("Salon bis", "http://127.0.0.1:1"),
-        ];
-        assert!(!is_last_reference(&remaining, "http://127.0.0.1:1"));
-    }
-
-    #[test]
-    fn test_sse_device_payload_extracts_device_json() {
-        let block = "event:device\ndata:{\"address\":\"AA\"}\n\n";
-        assert_eq!(
-            sse_device_payload(block).as_deref(),
-            Some("{\"address\":\"AA\"}")
-        );
-    }
-
-    #[test]
-    fn test_sse_device_payload_ignores_non_device_and_comments() {
-        assert_eq!(sse_device_payload("event:error\ndata:boom\n\n"), None);
-        assert_eq!(sse_device_payload(": keep-alive\n\n"), None);
-    }
-
-    // Criterion: a connected speaker can be selected as a playback target — the
-    // client posts to `/devices/{addr}/select`.
-    #[test]
-    fn test_device_action_url_builds_select_path() {
-        assert_eq!(
-            device_action_url("http://10.0.0.5:4000", "AA:BB:CC:DD:EE:FF", "select"),
-            "http://10.0.0.5:4000/devices/AA:BB:CC:DD:EE:FF/select"
-        );
-    }
-
-    // Criterion: deselecting removes the speaker — the client posts to
-    // `/devices/{addr}/deselect`.
-    #[test]
-    fn test_device_action_url_builds_deselect_path() {
-        assert_eq!(
-            device_action_url("http://10.0.0.5:4000", "AA:BB:CC:DD:EE:FF", "deselect"),
-            "http://10.0.0.5:4000/devices/AA:BB:CC:DD:EE:FF/deselect"
-        );
-    }
-
-    // Criterion: a per-speaker latency offset can be set — the client posts to
-    // `/devices/{addr}/offset`.
-    #[test]
-    fn test_device_action_url_builds_offset_path_tolerating_trailing_slash() {
-        assert_eq!(
-            device_action_url("http://10.0.0.5:4000/", "AA:BB:CC:DD:EE:FF", "offset"),
-            "http://10.0.0.5:4000/devices/AA:BB:CC:DD:EE:FF/offset"
-        );
-    }
-
-    // Criterion: `GET /targets` returns the current selection — the client builds
-    // the `/targets` URL, tolerating a trailing slash.
-    #[test]
-    fn test_targets_url_appends_path() {
-        assert_eq!(
-            targets_url("http://10.0.0.5:4000"),
-            "http://10.0.0.5:4000/targets"
-        );
-        assert_eq!(
-            targets_url("http://10.0.0.5:4000/"),
-            "http://10.0.0.5:4000/targets"
-        );
-    }
-
-    // Criterion: mobile exposes a Spotify start call — the client posts to
-    // `/spotify/start`.
-    #[test]
-    fn test_spotify_url_builds_start_path() {
-        assert_eq!(
-            spotify_url("http://10.0.0.5:4000", "start"),
-            "http://10.0.0.5:4000/spotify/start"
-        );
-    }
-
-    // Criterion: mobile exposes a Spotify stop call — the client posts to
-    // `/spotify/stop`, tolerating a trailing slash on the base.
-    #[test]
-    fn test_spotify_url_builds_stop_path_tolerating_trailing_slash() {
-        assert_eq!(
-            spotify_url("http://10.0.0.5:4000/", "stop"),
-            "http://10.0.0.5:4000/spotify/stop"
-        );
-    }
-
-    // Criterion: mobile exposes a Spotify status call — the client builds the
-    // `/spotify/status` URL.
-    #[test]
-    fn test_spotify_url_builds_status_path() {
-        assert_eq!(
-            spotify_url("http://10.0.0.5:4000", "status"),
-            "http://10.0.0.5:4000/spotify/status"
-        );
-    }
-
-    // Criterion (phase 5.2): mobile exposes an SSE now-playing subscription — the
-    // client builds the `/spotify/now-playing` URL, tolerating a trailing slash.
-    #[test]
-    fn test_now_playing_url_appends_path() {
-        assert_eq!(
-            now_playing_url("http://10.0.0.5:4000"),
-            "http://10.0.0.5:4000/spotify/now-playing"
-        );
-        assert_eq!(
-            now_playing_url("http://10.0.0.5:4000/"),
-            "http://10.0.0.5:4000/spotify/now-playing"
-        );
-    }
-
-    // Criterion (phase 5.2): the SSE reader parses a `now-playing` event block into
-    // a `NowPlaying` snapshot.
-    #[test]
-    fn test_sse_now_playing_payload_parses_now_playing_event() {
-        let block = concat!(
-            "event:now-playing\n",
-            "data:{\"state\":\"playing\",\"title\":\"Song\",\"artist\":\"Artist\",",
-            "\"album\":\"Album\",\"progress_ms\":12000,\"duration_ms\":210000}\n\n",
-        );
-        let np = sse_now_playing_payload(block).expect("parse now-playing event");
-        assert_eq!(np.state, blue2th_proto::NowPlayingState::Playing);
-        assert_eq!(np.title.as_deref(), Some("Song"));
-    }
-
-    // Criterion (phase 5.2): the SSE reader ignores keep-alive comments and other
-    // event kinds (returns None).
-    #[test]
-    fn test_sse_now_playing_payload_ignores_non_now_playing_and_comments() {
-        assert!(sse_now_playing_payload("event:error\ndata:boom\n\n").is_none());
-        assert!(sse_now_playing_payload(": keep-alive\n\n").is_none());
-    }
-
-    // ---- phase 6.4: the bearer on every call, and the pairing exchange ----
-
-    use crate::settings::{BackendEntry, PairingMethod};
-
-    /// Settings holding one active backend at `url`, paired or not.
-    ///
-    /// Built by hand rather than through `add`/`set_token`, so a fixture never
-    /// depends on the functions under test.
-    fn active_with_token(url: &str, token: Option<&str>) -> AppSettings {
-        AppSettings {
-            backends: vec![BackendEntry {
-                name: "Salon".to_string(),
-                url: url.to_string(),
-                restore_during_playback: true,
-                auto_reconnect: true,
-                token: token.map(str::to_string),
-                pairing: PairingMethod::Code,
-                // Phase 6.6: an entry that never met a discovered service.
-                id: None,
-            }],
-            active: Some(0),
-            auto_repair_url: true,
-            discovery_adds_backends: true,
-        }
-    }
-
-    /// The whole raw request once it has fully arrived (head, and body when a
-    /// `content-length` announces one). `None` means "keep reading".
-    fn request_complete(raw: &[u8]) -> Option<String> {
-        let text = String::from_utf8_lossy(raw).to_string();
-        let (head, body) = text.split_once("\r\n\r\n")?;
-        let length: usize = head
-            .lines()
-            .find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        (body.len() >= length).then(|| text.clone())
-    }
-
-    /// Read a header value out of a raw request.
-    fn header_value(raw: &str, name: &str) -> Option<String> {
-        raw.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case(name)
-                .then(|| value.trim().to_string())
-        })
-    }
-
-    /// Serve exactly one request on a throwaway loopback listener with a canned
-    /// reply, and hand back the base URL plus the raw request the client sent.
-    /// No real backend and no hardware: the point is what goes on the wire.
-    async fn canned_backend(
-        status_line: &'static str,
-        payload: &'static str,
-    ) -> Result<(String, tokio::task::JoinHandle<Result<String, String>>), String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("bind the test listener: {e}"))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("read the test listener address: {e}"))?;
-
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| format!("accept: {e}"))?;
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 1024];
-            let request = loop {
-                match request_complete(&raw) {
-                    Some(request) => break request,
-                    None => {
-                        let read = stream
-                            .read(&mut chunk)
-                            .await
-                            .map_err(|e| format!("read the request: {e}"))?;
-                        if read == 0 {
-                            return Err("the client closed before sending a request".to_string());
-                        }
-                        raw.extend_from_slice(&chunk[..read]);
-                    },
-                }
-            };
-            let response = format!(
-                "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{payload}",
-                payload.len()
-            );
-            stream
-                .write_all(response.as_bytes())
-                .await
-                .map_err(|e| format!("write the response: {e}"))?;
-            let _ = stream.flush().await;
-            Ok::<String, String>(request)
-        });
-
-        Ok((format!("http://{addr}"), handle))
-    }
-
-    // ---- backend protocol compatibility check (#33) ----
-    //
-    // A workspace build compiles one `blue2th-proto`, so a `HealthStatus::ok()`
-    // built in-process could never be incompatible with itself: every payload
-    // below is canned on the wire, with the numbers written out by hand.
-
-    // Criterion: mobile — `check_backend_protocol(url)` returns `Ok(())` for a
-    // backend whose announced range contains this app's `PROTOCOL_VERSION`.
-    #[tokio::test]
-    async fn test_check_backend_protocol_accepts_a_backend_inside_the_range() {
-        // Range 1..=1, matching `PROTOCOL_VERSION` at the time of writing.
-        let (base, served) = canned_backend(
-            "200 OK",
-            r#"{"status":"ok","version":"0.1.0","protocol":1,"protocol_min":1}"#,
-        )
-        .await
-        .expect("start the canned backend");
-
-        let checked = check_backend_protocol(&base).await;
-        let _ = served.await.expect("join the test listener");
-
-        assert_eq!(
-            blue2th_proto::PROTOCOL_VERSION,
-            1,
-            "the canned payload above is written for contract 1"
-        );
-        assert_eq!(
-            checked.map_err(|e| e.to_string()),
-            Ok(()),
-            "a backend announcing 1..=1 serves an app speaking 1"
-        );
-    }
-
-    // Criterion (non-nominal): a backend speaking an older contract than the app
-    // is reported as `BackendTooOld` — update the backend on the server.
-    #[tokio::test]
-    async fn test_check_backend_protocol_refuses_a_backend_that_is_too_old() {
-        let (base, served) = canned_backend(
-            "200 OK",
-            r#"{"status":"ok","version":"0.0.1","protocol":0,"protocol_min":0}"#,
-        )
-        .await
-        .expect("start the canned backend");
-
-        let checked = check_backend_protocol(&base).await;
-        let _ = served.await.expect("join the test listener");
-
-        assert_eq!(
-            checked.err().and_then(|e| e.protocol_mismatch()),
-            Some(ProtocolMismatch::BackendTooOld),
-            "the app is newer than the backend: the server is the side to update"
-        );
-    }
-
-    // Criterion (non-nominal): a backend that dropped support for apps this old
-    // is reported as `BackendTooNew` — update the app on the phone.
-    #[tokio::test]
-    async fn test_check_backend_protocol_refuses_a_backend_that_is_too_new() {
-        let (base, served) = canned_backend(
-            "200 OK",
-            r#"{"status":"ok","version":"9.9.9","protocol":99,"protocol_min":99}"#,
-        )
-        .await
-        .expect("start the canned backend");
-
-        let checked = check_backend_protocol(&base).await;
-        let _ = served.await.expect("join the test listener");
-
-        assert_eq!(
-            checked.err().and_then(|e| e.protocol_mismatch()),
-            Some(ProtocolMismatch::BackendTooNew),
-            "the backend no longer serves an app this old: the phone is the side to update"
-        );
-    }
-
-    // Criterion (non-nominal): a backend predating the mechanism announces
-    // neither field; both read `0`, which fails the upper bound and is reported
-    // as "backend too old".
-    #[tokio::test]
-    async fn test_check_backend_protocol_reads_a_payload_without_the_fields_as_too_old() {
-        let (base, served) = canned_backend("200 OK", r#"{"status":"ok","version":"0.1.0"}"#)
-            .await
-            .expect("start the canned backend");
-
-        let checked = check_backend_protocol(&base).await;
-        let _ = served.await.expect("join the test listener");
-
-        assert_eq!(
-            checked.err().and_then(|e| e.protocol_mismatch()),
-            Some(ProtocolMismatch::BackendTooOld),
-            "a backend that announces nothing is one to update"
-        );
-    }
-
-    // Criterion (non-nominal): an unreachable backend stays a plain transport
-    // error. "Cannot reach" must never read as "incompatible" — the two point at
-    // completely different fixes.
-    #[tokio::test]
-    async fn test_check_backend_protocol_reports_an_unreachable_backend_as_a_plain_error() {
-        // Port 1 is privileged and unbound: the connection is refused at once,
-        // with no listener and no hardware involved.
-        let checked = check_backend_protocol("http://127.0.0.1:1").await;
-
-        // Compared as one value so the failure shows what actually came back:
-        // it must be an error, carrying neither a mismatch nor a pairing hint.
-        assert_eq!(
-            checked.map_err(|e| (e.protocol_mismatch(), e.is_not_paired())),
-            Err((None, false)),
-            "a transport failure says nothing about the wire contract, nor about pairing"
-        );
-    }
-
-    // Criterion: every backend call carries the bearer when the active entry has
-    // one — asserted on the wire, for a GET call.
-    #[tokio::test]
-    async fn test_backend_calls_carry_the_bearer_token() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (base, served) = canned_backend("200 OK", r#"{"speakers":[],"routing":"idle"}"#)
-            .await
-            .expect("start the canned backend");
-        crate::settings::set_current(active_with_token(&base, Some("tok-123")));
-
-        let outcome = fetch_targets().await;
-        let request = served
-            .await
-            .expect("join the test listener")
-            .expect("serve one request");
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(outcome.is_ok(), "the call must succeed: {outcome:?}");
-        assert_eq!(
-            header_value(&request, "authorization").as_deref(),
-            Some("Bearer tok-123"),
-            "every guarded call must carry the bearer, got {request}"
-        );
-    }
-
-    // Criterion: the same holds for the calls that push a body — the config push
-    // is the one the settings page and the reconnection both go through.
-    #[tokio::test]
-    async fn test_the_config_push_carries_the_bearer_token() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (base, served) = canned_backend(
-            "200 OK",
-            r#"{"name":"Salon","restore_during_playback":true}"#,
-        )
-        .await
-        .expect("start the canned backend");
-        crate::settings::set_current(active_with_token(&base, Some("tok-123")));
-
-        let outcome = push_active_config().await;
-        let request = served
-            .await
-            .expect("join the test listener")
-            .expect("serve one request");
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(outcome.is_ok(), "the push must succeed: {outcome:?}");
-        assert_eq!(
-            header_value(&request, "authorization").as_deref(),
-            Some("Bearer tok-123")
-        );
-    }
-
-    // Criterion (non-nominal): with no token for the active backend the calls
-    // fail fast — the way an unconfigured backend does — instead of every screen
-    // failing on its own after a timeout.
-    #[tokio::test]
-    async fn test_a_call_without_a_token_fails_fast_as_not_paired() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        // Port 1 is never listening: reaching it at all would take a timeout.
-        crate::settings::set_current(active_with_token("http://127.0.0.1:1", None));
-
-        let started = std::time::Instant::now();
-        let error = fetch_targets()
-            .await
-            .expect_err("an unpaired app must not call the backend");
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(
-            error.is_not_paired(),
-            "the failure must point at pairing, got {error}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "no request may be attempted, so the call must return immediately"
-        );
-    }
-
-    // Criterion: `pair(base, code)` exchanges the code for the token — and sends
-    // no bearer, since the app has none yet.
-    #[tokio::test]
-    async fn test_pair_exchanges_the_code_for_the_token() {
-        let (base, served) = canned_backend("200 OK", r#"{"token":"api-token-value"}"#)
-            .await
-            .expect("start the canned backend");
-
-        let token = pair(&base, "K7M2QX").await;
-        let request = served
-            .await
-            .expect("join the test listener")
-            .expect("serve one request");
-
-        assert_eq!(
-            token.map_err(|e| e.to_string()),
-            Ok("api-token-value".to_string())
-        );
-        assert!(
-            request.starts_with("POST /pair "),
-            "the exchange must POST /pair, got {request}"
-        );
-        assert!(
-            request.contains("K7M2QX"),
-            "the submitted code must be on the wire, got {request}"
-        );
-        assert_eq!(
-            header_value(&request, "authorization"),
-            None,
-            "pairing is the one call made without a bearer"
-        );
-    }
-
-    // Criterion (non-nominal): a refused code reads as "not paired", distinct
-    // from an unreachable backend, so the settings page can say so.
-    #[tokio::test]
-    async fn test_pair_with_a_refused_code_reports_not_paired() {
-        let (base, served) = canned_backend("401 Unauthorized", "pairing refused")
-            .await
-            .expect("start the canned backend");
-
-        let error = pair(&base, "AAAAAA")
-            .await
-            .expect_err("a refused code must not yield a token");
-        let _ = served.await;
-
-        assert!(error.is_not_paired(), "got {error}");
-    }
-
-    // Criterion (non-nominal): the SSE feeds must treat a 401 as terminal rather
-    // than as a network blip — the subscription returns a "not paired" failure,
-    // which is what lets the reconnect loop stop instead of spinning forever.
-    #[tokio::test]
-    async fn test_now_playing_subscription_reports_not_paired_on_401() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (base, served) = canned_backend("401 Unauthorized", "not paired")
-            .await
-            .expect("start the canned backend");
-        crate::settings::set_current(active_with_token(&base, Some("stale-token")));
-
-        let error = subscribe_now_playing(|_| {})
-            .await
-            .expect_err("a 401 must end the subscription");
-        let _ = served.await;
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(error.is_not_paired(), "got {error}");
-    }
-
-    // Criterion (non-nominal): `/health` answers while everything else 401s, so
-    // the probe must reach it **without** a token — an alive-but-unpaired
-    // backend has to read as "paired?", never as "offline".
-    #[tokio::test]
-    async fn test_ping_backend_reaches_health_without_a_token() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (base, served) = canned_backend(
-            "200 OK",
-            r#"{"status":"ok","version":"0.1.0","auth_required":true}"#,
-        )
-        .await
-        .expect("start the canned backend");
-        crate::settings::set_current(active_with_token(&base, None));
-
-        let health = ping_backend().await;
-        let request = served
-            .await
-            .expect("join the test listener")
-            .expect("serve one request");
-        crate::settings::set_current(AppSettings::default());
-
-        assert_eq!(
-            health.map(|h| h.auth_required).map_err(|e| e.to_string()),
-            Ok(true),
-            "an unpaired app must still be able to tell the backend is alive"
-        );
-        assert_eq!(
-            header_value(&request, "authorization"),
-            None,
-            "there is no token to send yet"
-        );
-    }
-
-    // Criterion: once paired, the probe carries the bearer like every other
-    // call — one code path, whether the app holds a token or not.
-    #[tokio::test]
-    async fn test_ping_backend_carries_the_bearer_once_paired() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (base, served) = canned_backend(
-            "200 OK",
-            r#"{"status":"ok","version":"0.1.0","auth_required":true}"#,
-        )
-        .await
-        .expect("start the canned backend");
-        crate::settings::set_current(active_with_token(&base, Some("tok-123")));
-
-        let health = ping_backend().await;
-        let request = served
-            .await
-            .expect("join the test listener")
-            .expect("serve one request");
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(health.is_ok(), "the probe must succeed: {health:?}");
-        assert_eq!(
-            header_value(&request, "authorization").as_deref(),
-            Some("Bearer tok-123")
-        );
-    }
-
-    // Criterion: a 401 on a plain (non-SSE) call is surfaced as "not paired"
-    // too, not as a bare status line — a revoked token must read the same way
-    // whichever screen hits it first.
-    #[tokio::test]
-    async fn test_a_plain_call_reports_not_paired_on_401() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (base, served) = canned_backend("401 Unauthorized", "not paired")
-            .await
-            .expect("start the canned backend");
-        crate::settings::set_current(active_with_token(&base, Some("stale-token")));
-
-        let error = fetch_targets()
-            .await
-            .expect_err("a revoked token must not yield a selection");
-        let _ = served.await;
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(error.is_not_paired(), "got {error}");
-    }
-
-    // Criterion (non-nominal): the `/scan` feed treats a 401 as terminal in the
-    // same way `/spotify/now-playing` does — both SSE routes are guarded, so
-    // both must stop rather than retry a revoked token.
-    #[tokio::test]
-    async fn test_scan_reports_not_paired_on_401() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (base, served) = canned_backend("401 Unauthorized", "not paired")
-            .await
-            .expect("start the canned backend");
-        crate::settings::set_current(active_with_token(&base, Some("stale-token")));
-
-        let error = scan_devices()
-            .await
-            .expect_err("a 401 must end the scan feed");
-        let _ = served.await;
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(error.is_not_paired(), "got {error}");
-    }
-
-    // Criterion: a 401 from any route maps to the typed "not paired" failure,
-    // whatever the backend wrote in the body.
-    #[test]
-    fn test_backend_error_for_401_is_not_paired() {
-        let error = backend_error_for(401, "some server wording");
-        assert!(error.is_not_paired());
-        assert!(
-            error.to_string().contains(NOT_PAIRED),
-            "the user must read that the app is not paired, got {error}"
-        );
-    }
-
-    // Criterion: any other failure keeps the backend's own message, which is the
-    // only thing telling the user what actually went wrong.
-    #[test]
-    fn test_backend_error_for_another_status_keeps_the_backend_message() {
-        let error = backend_error_for(503, "Spotify client id not configured");
-        assert!(!error.is_not_paired());
-        assert_eq!(error.to_string(), "Spotify client id not configured");
-
-        // An empty body still has to say something.
-        let bare = backend_error_for(500, "");
-        assert!(!bare.to_string().trim().is_empty());
-    }
-
-    // ---- #52: a refused Bluetooth pairing is typed, but only by /connect ----
-
-    /// Every status the backend answers today, straight from `AppError`: 400,
-    /// 401, 403, 404, 409, 412, 429, 500, 502, 503. Eight of them come from the
-    /// Spotify mapping alone, which is why no status-only rule can own a
-    /// route-specific meaning.
-    const BACKEND_STATUSES: [u16; 10] = [400, 401, 403, 404, 409, 412, 429, 500, 502, 503];
-
-    // Criterion: `backend_error_for` flags **nothing** as a pairing failure —
-    // 409 included. It is the single mapping point for every route, so anything
-    // it flags becomes global, and the next status added server-side would
-    // re-break the flag silently.
-    #[test]
-    fn test_backend_error_for_flags_no_status_as_a_pairing_failure() {
-        for status in BACKEND_STATUSES {
-            let error = backend_error_for(status, "boom");
-            assert!(
-                !error.is_pairing_failed(),
-                "HTTP {status} must carry no pairing meaning of its own, got {error}"
-            );
-        }
-    }
-
-    // Criterion: 409 in particular is not flagged here. It is already
-    // `SpotifyApiError::NotConnected`, and the connect route is the only place
-    // allowed to read it as a refused speaker.
-    #[test]
-    fn test_backend_error_for_409_is_not_flagged_as_a_pairing_failure() {
-        let error = backend_error_for(409, "pairing failed: Authentication Timeout");
-        assert!(
-            !error.is_pairing_failed(),
-            "a bare 409 says nothing about a Bluetooth bond, got {error}"
-        );
-        assert!(
-            !error.is_not_paired(),
-            "a 409 must not read as an unpaired backend either, got {error}"
-        );
-    }
-
-    // Criterion: the response status is **retained** on the error instead of
-    // being interpreted — that is what lets a single route, and no one else,
-    // give it a meaning.
-    #[test]
-    fn test_backend_error_for_retains_the_response_status() {
-        for status in BACKEND_STATUSES {
-            let error = backend_error_for(status, "boom");
-            assert_eq!(
-                error.status(),
-                Some(status),
-                "HTTP {status} must survive on the error, got {error}"
-            );
-        }
-    }
-
-    // Criterion: the 401 rule is unchanged — it is genuinely global, since any
-    // route can reject a stale token. It stays typed, and it keeps its status.
-    #[test]
-    fn test_backend_error_for_401_is_still_not_paired() {
-        let error = backend_error_for(401, "some server wording");
-        assert!(error.is_not_paired(), "got {error}");
-        assert!(
-            !error.is_pairing_failed(),
-            "an unpaired app is not a refused speaker, got {error}"
-        );
-        assert_eq!(error.status(), Some(401), "got {error}");
-        assert!(
-            error.to_string().contains(NOT_PAIRED),
-            "the user must read that the app is not paired, got {error}"
-        );
-    }
-
-    // Criterion: the body still survives for every status but the typed 401 —
-    // the backend's own wording is all the user gets on most screens.
-    #[test]
-    fn test_backend_error_for_keeps_the_body_for_every_status() {
-        for status in BACKEND_STATUSES.into_iter().filter(|s| *s != 401) {
-            let error = backend_error_for(status, "  the backend's own wording  ");
-            assert_eq!(
-                error.to_string(),
-                "the backend's own wording",
-                "HTTP {status} must keep the body verbatim"
-            );
-        }
-    }
-
-    // Criterion: with nothing to show, every status falls back to the plain
-    // status line — never to the Bluetooth pairing wording.
-    #[test]
-    fn test_backend_error_for_without_a_body_falls_back_to_the_status_line() {
-        for status in BACKEND_STATUSES.into_iter().filter(|s| *s != 401) {
-            let error = backend_error_for(status, "   ");
-            assert_eq!(error.to_string(), format!("HTTP {status}"));
-            assert_ne!(
-                error.to_string(),
-                BLUETOOTH_PAIRING_FAILED,
-                "a bodiless HTTP {status} must not be dressed as a refused speaker"
-            );
-        }
-    }
-
-    // Criterion (regression, the reason this pass exists): an error built the
-    // way `/spotify/play` builds one — 409, a Spotify body — is not a pairing
-    // failure, because it never went through the connect route. This is what
-    // stops the two meanings collapsing back together.
-    #[test]
-    fn test_a_409_from_the_spotify_route_is_never_a_pairing_failure() {
-        let error = backend_error_for(409, "no active Spotify device");
-        assert!(
-            !error.is_pairing_failed(),
-            "SpotifyApiError::NotConnected is not a refused speaker, got {error}"
-        );
-        assert_eq!(
-            error.to_string(),
-            "no active Spotify device",
-            "the Spotify wording is all the dialog shows"
-        );
-    }
-
-    // Criterion (regression): the same for the 502 that burnt the first attempt
-    // — a failed Spotify token exchange is not a speaker refusing the bond, and
-    // it keeps its body.
-    #[test]
-    fn test_backend_error_for_502_is_not_a_pairing_failure_and_keeps_its_body() {
-        let error = backend_error_for(502, "Spotify token exchange failed: invalid code");
-        assert!(
-            !error.is_pairing_failed(),
-            "a failed Spotify token exchange is not a refused speaker, got {error}"
-        );
-        assert!(!error.is_not_paired(), "got {error}");
-        assert_eq!(
-            error.to_string(),
-            "Spotify token exchange failed: invalid code",
-            "a 502 must keep the backend's own wording verbatim"
-        );
-    }
-
-    // ---- the connect route is the only producer of the flag ----
-
-    // Criterion: the connect route's pure mapping turns a retained 409 into a
-    // pairing failure, keeping the BlueZ wording the backend sent.
-    #[test]
-    fn test_pairing_failure_if_conflict_flags_a_retained_409() {
-        let error = backend_error_for(409, "pairing failed: Authentication Timeout")
-            .pairing_failure_if_conflict();
-
-        assert!(
-            error.is_pairing_failed(),
-            "a 409 on /connect means the speaker refused the bond, got {error}"
-        );
-        assert!(
-            !error.is_not_paired(),
-            "a refused speaker must not read as an unpaired backend, got {error}"
-        );
-        assert_eq!(
-            error.to_string(),
-            "pairing failed: Authentication Timeout",
-            "the BlueZ wording is what tells the operator what happened"
-        );
-    }
-
-    // Criterion: a bodiless 409 on the connect route still reads as a pairing
-    // failure, falling back to the constant rather than to a bare status line.
-    #[test]
-    fn test_pairing_failure_if_conflict_without_a_body_falls_back_to_the_constant() {
-        let error = backend_error_for(409, "   ").pairing_failure_if_conflict();
-        assert!(error.is_pairing_failed(), "got {error}");
-        assert_eq!(error.to_string(), BLUETOOTH_PAIRING_FAILED);
-    }
-
-    // Criterion: the bodiless case is recognised by comparing the message with
-    // the status line, so a backend answering 409 with `HTTP 409` as its body
-    // takes that same branch. Harmless, and pinned here so it stays a known
-    // property rather than a surprise: the row is flagged either way, and both
-    // messages say the same thing to the log — the row itself shows the
-    // localised `device.pairing_failed`, never this text.
-    #[test]
-    fn test_pairing_failure_if_conflict_with_a_status_line_body_is_still_flagged() {
-        let error = backend_error_for(409, "HTTP 409").pairing_failure_if_conflict();
-        assert!(error.is_pairing_failed(), "got {error}");
-        assert_eq!(error.to_string(), BLUETOOTH_PAIRING_FAILED);
-    }
-
-    // Criterion: every other status passes through unflagged, so a connect that
-    // failed for any other reason still greys the row exactly as before.
-    #[test]
-    fn test_pairing_failure_if_conflict_leaves_every_other_status_unflagged() {
-        for status in BACKEND_STATUSES.into_iter().filter(|s| *s != 409) {
-            let error = backend_error_for(status, "boom").pairing_failure_if_conflict();
-            assert!(
-                !error.is_pairing_failed(),
-                "only a 409 is a refused bond, HTTP {status} gave {error}"
-            );
-        }
-    }
-
-    // Criterion: a `not_paired` error passes through untouched — a 401 on the
-    // connect route is still "pair the app with the backend", not "the speaker
-    // refused the bond".
-    #[test]
-    fn test_pairing_failure_if_conflict_leaves_a_not_paired_error_untouched() {
-        let error = backend_error_for(401, "stale token").pairing_failure_if_conflict();
-        assert!(error.is_not_paired(), "got {error}");
-        assert!(
-            !error.is_pairing_failed(),
-            "the app-to-backend pairing and the Bluetooth one must not collide, got {error}"
-        );
-        assert!(error.to_string().contains(NOT_PAIRED), "got {error}");
-    }
-
-    // Criterion: `not_paired` wins over the connect route's reading even when
-    // the two coincide. `backend_error_for` cannot produce this pair today (only
-    // a 401 sets the flag), so the guard is what makes the precedence a rule
-    // rather than an accident of the current status mapping — and this test is
-    // what fails if the guard is dropped.
-    #[test]
-    fn test_pairing_failure_if_conflict_leaves_a_not_paired_409_untouched() {
-        let error = BackendError {
-            status: Some(CONFLICT),
-            ..BackendError::not_paired()
-        }
-        .pairing_failure_if_conflict();
-
-        assert!(error.is_not_paired(), "got {error}");
-        assert!(
-            !error.is_pairing_failed(),
-            "an unpaired app must never be reported as a refused speaker, got {error}"
-        );
-    }
-
-    // Criterion: a failure that never saw a response (no token stored) carries
-    // no status, so the connect mapping cannot flag it.
-    #[test]
-    fn test_pairing_failure_if_conflict_leaves_a_statusless_error_untouched() {
-        let error = BackendError::new("connection refused");
-        assert_eq!(error.status(), None, "got {error}");
-        let error = error.pairing_failure_if_conflict();
-        assert!(!error.is_pairing_failed(), "got {error}");
-        assert_eq!(error.to_string(), "connection refused");
-    }
-
-    // Criterion: the constructor mirrors `not_paired()` — flagged as a pairing
-    // failure, and not as an unpaired backend.
-    #[test]
-    fn test_pairing_failed_constructor_is_flagged_as_a_pairing_failure() {
-        let error = BackendError::pairing_failed();
-        assert!(error.is_pairing_failed(), "got {error}");
-        assert!(!error.is_not_paired(), "got {error}");
-        assert!(error.protocol_mismatch().is_none(), "got {error}");
-    }
-
-    // Criterion: end to end, `connect_device` is the route that applies the
-    // mapping — a backend answering 409 there yields a flagged error.
-    #[tokio::test]
-    async fn test_connect_device_reports_a_pairing_failure_on_409() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (base, served) =
-            canned_backend("409 Conflict", "pairing failed: Authentication Timeout")
-                .await
-                .expect("start the canned backend");
-        crate::settings::set_current(active_with_token(&base, Some("tok-123")));
-
-        let error = connect_device("AA:BB:CC:DD:EE:FF")
-            .await
-            .expect_err("a refused bond must not yield a device");
-        let _ = served.await;
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(
-            error.is_pairing_failed(),
-            "the connect route must type the 409, got {error}"
-        );
-    }
-
-    // Criterion (regression): the very same status on another route is not
-    // flagged, because the mapping lives on the connect route alone.
-    #[tokio::test]
-    async fn test_play_does_not_report_a_pairing_failure_on_409() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (base, served) = canned_backend("409 Conflict", "no active Spotify device")
-            .await
-            .expect("start the canned backend");
-        crate::settings::set_current(active_with_token(&base, Some("tok-123")));
-
-        let error = play()
-            .await
-            .expect_err("a 409 must not yield a playback state");
-        let _ = served.await;
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(
-            !error.is_pairing_failed(),
-            "only /connect reads a 409 as a refused bond, got {error}"
-        );
-        assert_eq!(error.to_string(), "no active Spotify device");
-    }
-
-    // Criterion (regression): the sibling route built on the very same helper is
-    // not flagged either. `connect_device` and `disconnect_device` both go
-    // through `post_device_action`, so moving the mapping one level down is the
-    // easy accident that would make the flag inexact again — this is the test
-    // that catches it, which the `/spotify/play` one cannot.
-    #[tokio::test]
-    async fn test_disconnect_device_does_not_report_a_pairing_failure_on_409() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (base, served) = canned_backend("409 Conflict", "device is busy")
-            .await
-            .expect("start the canned backend");
-        crate::settings::set_current(active_with_token(&base, Some("tok-123")));
-
-        let error = disconnect_device("AA:BB:CC:DD:EE:FF")
-            .await
-            .expect_err("a 409 must not yield a device");
-        let _ = served.await;
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(
-            !error.is_pairing_failed(),
-            "the connect route alone reads a 409 as a refused bond, got {error}"
-        );
-        assert_eq!(error.to_string(), "device is busy");
-    }
-
-    // Criterion: switching backends quietens the one being left behind with
-    // **its own** token — the active token is by then the other backend's, so
-    // sending that (or none) would have the pause refused with a 401.
-    #[tokio::test]
-    async fn test_activate_backend_pauses_the_previous_one_with_its_own_token() {
-        let _guard = SETTINGS_GUARD.lock().await;
-        let (leaving, served) = canned_backend("204 No Content", "")
-            .await
-            .expect("start the canned backend");
-
-        let mut settings = active_with_token(&leaving, Some("leaving-token"));
-        settings
-            .add("Bureau", "http://127.0.0.1:2")
-            .expect("add the backend being switched to");
-        settings
-            .set_token(1, Some("arriving-token".to_string()))
-            .expect("pair the backend being switched to");
-
-        // Fails on the arriving backend (port 2 is never listening); the pause on
-        // the one being left is what this test reads.
-        let _ = activate_backend(&mut settings, 1).await;
-        let request = served
-            .await
-            .expect("join the test listener")
-            .expect("serve one request");
-        crate::settings::set_current(AppSettings::default());
-
-        assert!(
-            request.starts_with("POST /spotify/pause "),
-            "the backend being left must be paused, got {request}"
-        );
-        assert_eq!(
-            header_value(&request, "authorization").as_deref(),
-            Some("Bearer leaving-token"),
-            "the pause must carry the leaving backend's own token, got {request}"
-        );
-    }
-
-    // Criterion: the app resolves the active backend's address **and** token in
-    // one place, so no call site can forget the bearer.
-    #[test]
-    fn test_authed_base_from_returns_the_url_and_token() {
-        let settings = active_with_token("http://192.168.1.107:4000", Some("tok-123"));
-        assert_eq!(
-            authed_base_from(&settings).map_err(|e| e.to_string()),
-            Ok((
-                "http://192.168.1.107:4000".to_string(),
-                "tok-123".to_string()
-            ))
-        );
-    }
-
-    // Criterion (non-nominal): an active backend with no token is "not paired",
-    // not "no backend configured" — the two send the user to different places.
-    #[test]
-    fn test_authed_base_from_without_a_token_reports_not_paired() {
-        let settings = active_with_token("http://192.168.1.107:4000", None);
-        let error = authed_base_from(&settings).expect_err("an unpaired backend has no bearer");
-        assert!(error.is_not_paired(), "got {error}");
-    }
-
-    // Criterion: with nothing active the failure stays the phase 6.2 one.
-    #[test]
-    fn test_authed_base_from_without_an_active_backend_is_unconfigured() {
-        let error = authed_base_from(&AppSettings::default())
-            .expect_err("an unconfigured app must have no address");
-        assert!(
-            error.to_string().contains(NO_BACKEND_CONFIGURED),
-            "got {error}"
-        );
-        assert!(
-            !error.is_not_paired(),
-            "nothing configured is not the same as not paired"
-        );
-    }
-
-    // Criterion: the pairing exchange posts to `{base}/pair`, tolerating a
-    // trailing slash on the base like every other URL builder here.
-    #[test]
-    fn test_pair_url_appends_path() {
-        assert_eq!(
-            pair_url("http://10.0.0.5:4000"),
-            "http://10.0.0.5:4000/pair"
-        );
-        assert_eq!(
-            pair_url("http://10.0.0.5:4000/"),
-            "http://10.0.0.5:4000/pair"
-        );
-    }
-
-    // Criterion: the credential travels as a bearer, the scheme the server
-    // parses.
-    #[test]
-    fn test_auth_header_value_is_a_bearer() {
-        assert_eq!(auth_header_value("tok-123"), "Bearer tok-123");
-    }
-}
+mod tests;
+
+// #196: the calls over a real TLS handshake, against a loopback backend with
+// a certificate made for the test. Native only, like the `tls` module.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tls_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod pake_tests;

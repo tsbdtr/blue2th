@@ -17,12 +17,20 @@ A single **cargo workspace** with three layers (design record in `docs/ARCHITECT
   JNI left is `jni_util.rs` (multicast lock) and `lifecycle.rs` (presence hooks).
   The workspace root holds no package of its own — it is a virtual manifest.
 - **server** — `blue2th-server`: Axum/Tokio backend on the Linux PC. Drives BlueZ
-  (`bluer`) and audio (`rodio`/PipeWire). This is where the audio engine lives.
+  (`bluer`) and audio (PipeWire). This is where the audio engine lives.
 - **proto** — `blue2th-proto`: serde DTOs shared by mobile and server. **Must stay
   target-agnostic** — no platform or hardware dependencies, ever.
+  One exception to "DTOs only": the SPAKE2 pairing exchange lives in
+  `blue2th_proto::pake`, behind the non-default `pake` feature, so that the app
+  and the backend compute the same bytes from one source (#197). It is still
+  target-agnostic — pure Rust, no platform or hardware dependency — and the
+  browser build does not compile it.
 
 A feature may touch one, two, or all three layers. Quality commands run across the
 whole workspace; the Android NDK build runs only when the mobile layer changed.
+
+`xtask` is a fourth workspace member but not a layer: repository tooling behind
+`cargo check-conventions` (#180). It ships nothing and depends on no project crate.
 
 ### librespot stays a subprocess — never a crate
 
@@ -43,8 +51,32 @@ rather than being noticed later.
 
 ```bash
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W clippy::todo -W clippy::unreachable -W clippy::unimplemented
+scripts/clippy.sh
+cargo check-conventions
 cargo test --workspace
+```
+
+`cargo check-conventions` enforces the conventions no compiler or lint sees: the
+SPDX header and unit tests in sibling files (both below). Each rule has a level —
+`allow`, `warn`, `deny` — and optional exact-path exclusions, in
+`[workspace.metadata.conventions]` of the root `Cargo.toml`. CI runs it with
+`-D warnings`, so a rule set to `warn` still fails there. Exit 2 means the check
+could not run (bad config, no git), never that it passed.
+
+`scripts/clippy.sh` is the one definition of the lint. It runs `cargo clippy`
+three times — the whole workspace on the host, then `blue2th-frontend` for
+`aarch64-linux-android` and for `wasm32-unknown-unknown` (`--features web`) — each
+with `-D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic
+-W clippy::todo -W clippy::unreachable -W clippy::unimplemented`, and stops at the
+first failure. A host-only lint never sees the Android or browser code, so an item
+only one target uses reads as dead and used to collect an `allow(dead_code)`; gate
+it with `cfg` instead. The cross targets are needed once, and the script refuses
+to run (exit 2) without them — or without the NDK, which the Android lint needs
+for `ring`'s C (`ANDROID_NDK_HOME`, else the highest version under
+`$ANDROID_HOME/ndk/`):
+
+```bash
+rustup target add aarch64-linux-android wasm32-unknown-unknown
 ```
 
 `--workspace` is kept for explicitness, not for effect: since the mobile crate moved
@@ -74,6 +106,27 @@ it from `blue2th-frontend/tailwind.css` on every Android build.
 `blue2th-frontend/build.rs` creates an empty one when it is missing, because
 `asset!("/assets/tailwind.css")` fails at macro expansion — without it a fresh clone
 could not even run `cargo test`. Never commit that file.
+
+When the **browser** frontend changed, or a route it calls, also run it end to end
+(#49):
+
+```bash
+scripts/e2e.sh                  # every scenario
+scripts/e2e.sh -g "lost speaker" # Playwright's own arguments pass through
+```
+
+It serves the release bundle from the real `blue2th-server` and drives it in
+headless Chromium, inside one container without network: BlueZ is mocked at the
+D-Bus boundary (`e2e/stack/bluez.py`), PipeWire and WirePlumber are real, and
+nothing of the PC is reachable. It needs `podman` and `dx`. The CI `e2e` job runs
+the same script. On a failure, `target/e2e/` holds the trace, a screenshot and
+the log of each part.
+
+**No test mode in the application for its sake**: a scenario needing one belongs
+at the D-Bus or PipeWire boundary, in `e2e/stack/`. The scenarios find controls by
+their French text or accessible name, so rewording a label means updating
+`e2e/tests/page.ts`. Tests are never retried: one that passes the second time is
+a defect.
 
 ### After a Dioxus / `dx` upgrade — re-diff the frozen Android files
 
@@ -145,8 +198,8 @@ only rebuilds the ABI it targets, so a stale sibling can look like a missing sym
 
 No copyright block, no Apache boilerplate — the full texts live in
 `LICENSE-APACHE` and `LICENSE-MIT`, and the manifests declare
-`license.workspace = true`. A new file without it fails the `licence-headers` job
-in CI.
+`license.workspace = true`. A new file without it fails `cargo check-conventions`
+(`spdx-header`), in the pre-commit hook and in the `licence-headers` CI job.
 
 The project is dual-licensed `MIT OR Apache-2.0`, the Rust ecosystem convention:
 MIT is short and familiar, Apache-2.0 carries an explicit patent grant, and the
@@ -159,7 +212,7 @@ templates are dx's code, not ours.
 ### Error Handling
 - **No `unwrap()` or `expect()` outside `#[cfg(test)]`** — use `?` to propagate, or handle `None`/`Err` explicitly
 - **Server (Axum) handlers** return `Result<Json<T>, AppError>` (`AppError: IntoResponse`); internal logic uses typed errors (`bluer::Result<_>`, `Result<_, AudioError>`). Propagate with `?`, never panic
-- **Proto** types carry no error handling — they are plain serde DTOs and must not depend on platform/hardware crates
+- **Proto** types carry no error handling — they are plain serde DTOs and must not depend on platform/hardware crates. The exception is `blue2th_proto::pake` (feature `pake`), whose exchange can fail on a malformed peer message: one source for both sides' bytes is worth that (#197)
 - **UI event handlers** that call the backend (over `reqwest`) must handle both `Ok` and `Err` — surface errors to the user via state (e.g. `Signal<Option<String>>` for an error message), never silently drop them
 - **`panic!`, `todo!`, `unreachable!`** are forbidden outside test code
 
@@ -174,6 +227,32 @@ templates are dx's code, not ours.
 - No `clone()` without a comment explaining why it is necessary
 - No `println!` or `dbg!` in production code
 - Use owned types (`String`, `Vec<T>`) for Dioxus props; use `&str`, `&[T]` in pure functions
+
+### Unit tests live beside the module, not inside it
+
+A module's unit tests go in a sibling file, declared at the end of the module
+(#172):
+
+```
+src/
+├── audio.rs          ← ends with `#[cfg(test)] mod tests;`
+└── audio/
+    └── tests.rs      ← `use super::*;` and the tests
+```
+
+Inline, the tests outgrew the code they test — three quarters of `audio.rs` and
+`router_actor.rs` — and reading the production code meant scrolling past them.
+The test module stays a **child** of its module, so it reaches private items
+through `use super::*` and nothing becomes `pub` for a test's sake.
+
+- A crate root maps to `src/tests.rs`. `lib.rs` and `main.rs` of one package
+  would both resolve there, so only one of them carries tests.
+- A second test module keeps its own name and file (`audio/router_tests.rs`).
+- Test-support code that other modules import (`graph::fake`,
+  `router_actor::testing`) is not a test module and stays inline.
+- Never write a new `#[cfg(test)] mod tests { … }` block. `cargo check-conventions`
+  refuses one (`inline-tests`): an inline `cfg(test)` module that holds a test
+  function. Test-support modules hold none, which is how they pass.
 
 ### Comments
 
@@ -268,9 +347,10 @@ reply with the reason instead of complying. Compliance is not engineering.
 - When a user describes a new feature, **before** filling `tdd/feature.md` and before running `/tdd`:
   1. Ask the user to describe the **nominal usage scenario** (the happy path: who does what, what happens, what they see).
   2. Identify the **obvious non-nominal cases** (errors, empty states, permission denied, unavailable hardware…) and ask the user how each should be handled.
+     Then walk the **Transitions** section of `tdd/feature.template.md` with the user, entry by entry: each one gets its expected behaviour, an explicit "out of scope", or "n/a" with the reason. Errors are the cases people think of; a speaker that comes back, an app sent to the background or a daemon that stalls are the ones a spec has forgotten (#53, #70, #122, #134).
   3. If the change is visible on screen (the **mobile** layer), ask **how it is represented**: which surface carries it (a status dot, a standing banner, a toast, a disabled control), what colour, and where it sits relative to what is already there. Write the answer into the **nominal scenario** and the **acceptance criteria** — not into a prompt. Dioxus components are not test-runnable here, so for anything rendered the spec is the *only* record; left unasked, the least verifiable half of a feature ends up the least specified. Assume nothing reaches the user through an HTML `title`: a phone has no hover.
   4. Run a **code impact analysis**: query the knowledge graph (`graphify query`) and read the relevant source files to identify which functions/files need to change, determine **which layers are touched** (mobile / server / proto), and flag any risks (breaking changes, Android-only JNI paths, Axum route/handler changes, BlueZ/PipeWire hardware boundaries, shared-DTO contract changes, UI state implications).
-  5. Only once the scenarios and impact are clear: fill `tdd/feature.md` — the **Change Type** (the Conventional Commits type the branch and the pull request will carry), the **Tracking Issue** (`#N` when the work is already filed, `none` otherwise), the **Layers touched** checkboxes, and the **Manual verification** section with what no test can check *and how to trigger it*.
+  5. Only once the scenarios and impact are clear: fill `tdd/feature.md` — the **Change Type** (the Conventional Commits type the branch and the pull request will carry), the **Tracking Issue** (`#N` when the work is already filed, `none` otherwise), the **Layers touched** checkboxes, the **Guards** (for each *never / only / exactly / empty* criterion, the near-miss input only that guard rejects), the **Captured fixtures** (real data a spike or a measurement already produced, with its provenance), for every **acceptance criterion that names an external value** (a node name, a property, a flag, a default) where that value was observed or that it is assumed (#69), and the **Manual verification** section with what no test can check *and how to trigger it*.
   6. Then **stop**. Show what was written and wait for the user's go-ahead before running anything. This is the cheapest checkpoint in the cycle: three agents work from that file, and a wrong spec costs three phases. Do not fill the file and start the phases in one move.
 - `/tdd all` ends by opening the pull request, and stops there. **Never merge it** — that is the last human checkpoint. Once a human has, run `/tdd cleanup`, which reads the pull request state first and refuses on one that is open or closed-without-merge rather than deleting the work.
 - Agents are defined in `.claude/agents/`: `tdd-test-writer`, `tdd-implementer`, `tdd-reviewer`. Every `gh` call stays in the orchestrating skill: the three agents run headless, where a permission prompt has nobody to answer it.

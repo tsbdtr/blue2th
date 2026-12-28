@@ -1,0 +1,9 @@
+{
+  "name": "blue2th-e2e",
+  "private": true,
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}

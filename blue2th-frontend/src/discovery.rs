@@ -12,8 +12,10 @@
 //! is live, whether a failed lock stops the browse, and what a find means for the
 //! settings ([`crate::settings::reconcile`]) — is pure and tested here.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use blue2th_proto::DiscoveredBackend;
 
 /// Why a browse could not be run or completed.
@@ -23,6 +25,7 @@ pub enum DiscoveryError {
     /// not be resolved, so the Search button is disabled and nothing is tried.
     Unsupported,
     /// The mDNS browse itself failed (socket, interface, timeout plumbing).
+    #[cfg(not(target_arch = "wasm32"))]
     Browse(String),
 }
 
@@ -32,6 +35,7 @@ impl std::fmt::Display for DiscoveryError {
             DiscoveryError::Unsupported => {
                 write!(f, "this device cannot search the network")
             },
+            #[cfg(not(target_arch = "wasm32"))]
             DiscoveryError::Browse(detail) => write!(f, "{detail}"),
         }
     }
@@ -40,12 +44,34 @@ impl std::fmt::Display for DiscoveryError {
 impl std::error::Error for DiscoveryError {}
 
 /// How long a browse listens before reporting what it found.
+#[cfg(not(target_arch = "wasm32"))]
 pub const BROWSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Whether the Search button is live, derived from the cached preflight verdict.
-/// Pure, so the disabled case is testable with no JNI at all.
+/// Whether this target can browse for backends at all: the browser offers no
+/// mDNS (#159).
+const BROWSE_AVAILABLE: bool = cfg!(not(target_arch = "wasm32"));
+
+/// Whether the Search button is live, derived from the cached preflight verdict
+/// and from whether this target can browse at all.
+///
+/// ```
+/// let _ = blue2th_frontend::discovery::search_enabled(true);
+/// ```
+///
+/// Whether the target can browse is not the caller's to say: a call that
+/// passes it does not compile.
+///
+/// ```compile_fail
+/// let _ = blue2th_frontend::discovery::search_enabled(true, true);
+/// ```
 pub fn search_enabled(multicast_supported: bool) -> bool {
-    multicast_supported
+    search_enabled_on(multicast_supported, BROWSE_AVAILABLE)
+}
+
+/// [`search_enabled`] for a given browse availability. Pure and private, so the
+/// browser's case is testable on the host and no call site can pass `true`.
+fn search_enabled_on(multicast_supported: bool, browse_available: bool) -> bool {
+    multicast_supported && browse_available
 }
 
 /// Whether the browse runs, given whether the multicast lock was acquired. Pure.
@@ -53,6 +79,7 @@ pub fn search_enabled(multicast_supported: bool) -> bool {
 /// A failed lock must **not** fail the scan: some devices do not filter
 /// multicast, and in hotspot mode the phone is the access point. Only the browse
 /// result decides what the user is told.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn browse_proceeds(lock_acquired: bool) -> bool {
     // Deliberately ignores its input: the lock is an optimisation, not a
     // precondition. Kept as a named function so the rule is pinned by a test
@@ -69,6 +96,7 @@ pub fn browse_proceeds(lock_acquired: bool) -> bool {
 /// not errors, and manual entry plus the QR stay the way out.
 ///
 /// The network seam itself is validated by hand on a device.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn browse(timeout: Duration) -> Result<Vec<DiscoveredBackend>, DiscoveryError> {
     if !crate::jni_util::multicast_supported() {
         return Err(DiscoveryError::Unsupported);
@@ -115,6 +143,7 @@ pub async fn browse(timeout: Duration) -> Result<Vec<DiscoveredBackend>, Discove
 /// an id already listed: a multi-homed backend resolves once per interface, and
 /// listing it twice would show the same machine as two entries and make the scan
 /// repair it twice.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn is_new_find(found: &[DiscoveredBackend], candidate: &DiscoveredBackend) -> bool {
     !found
         .iter()
@@ -125,9 +154,12 @@ pub fn is_new_find(found: &[DiscoveredBackend], candidate: &DiscoveredBackend) -
 /// usable IPv4 address. Address selection is `min` rather than "first" so a
 /// multi-homed backend resolves to the same URL on every scan — a `HashSet` has
 /// no order, and an unstable URL would look like a move on each browse.
+#[cfg(not(target_arch = "wasm32"))]
 fn resolved_to_backend(service: &mdns_sd::ResolvedService) -> Option<DiscoveredBackend> {
     let addr = service.get_addresses_v4().into_iter().min()?;
-    let url = format!("http://{addr}:{}", service.get_port());
+    // `https://`: the backend serves its API over TLS (#195), and the app
+    // pins its key (#196).
+    let url = format!("https://{addr}:{}", service.get_port());
     // The DTO is built by proto from the TXT pairs, so the app reads exactly what
     // the server writes.
     let txt: Vec<(&str, &str)> = [blue2th_proto::TXT_KEY_ID, blue2th_proto::TXT_KEY_NAME]
@@ -236,10 +268,10 @@ impl Drop for MulticastGuard {
 }
 
 /// No multicast filtering to lift off Android: the browse runs as-is.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 struct MulticastGuard;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 impl MulticastGuard {
     fn acquire() -> Option<Self> {
         Some(Self)
@@ -247,113 +279,4 @@ impl MulticastGuard {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Criterion: the Search button's enabled state is a pure function over the
-    // cached preflight verdict — a ROM that cannot resolve `MulticastLock`
-    // renders it disabled, and no JNI call is ever attempted.
-    #[test]
-    fn test_search_enabled_follows_the_preflight_verdict() {
-        assert!(search_enabled(true), "a capable ROM keeps the button live");
-        assert!(
-            !search_enabled(false),
-            "a failed preflight disables the button rather than failing on tap"
-        );
-    }
-
-    // Criterion (non-nominal): the multicast lock could not be acquired — browse
-    // anyway. Only the browse result decides what the user is told.
-    #[test]
-    fn test_browse_proceeds_even_without_the_multicast_lock() {
-        assert!(browse_proceeds(true));
-        assert!(
-            browse_proceeds(false),
-            "a failed lock is not a failed scan: hotspot mode has the phone as AP"
-        );
-    }
-
-    /// A discovered service, for the deduplication cases.
-    fn service(id: Option<&str>, url: &str) -> DiscoveredBackend {
-        DiscoveredBackend {
-            id: id.map(str::to_string),
-            name: "blue2th-PC".to_string(),
-            url: url.to_string(),
-        }
-    }
-
-    // Criterion (non-nominal): the same instance resolves more than once on a
-    // busy network — a repeat at the same address is the same machine.
-    #[test]
-    fn test_is_new_find_rejects_a_repeat_at_the_same_address() {
-        let found = vec![service(Some("salon-id"), "http://192.168.1.107:4000")];
-        assert!(!is_new_find(
-            &found,
-            &service(Some("salon-id"), "http://192.168.1.107:4000")
-        ));
-        // Even when the repeat lost its TXT id on the second resolution.
-        assert!(!is_new_find(
-            &found,
-            &service(None, "http://192.168.1.107:4000")
-        ));
-    }
-
-    // Criterion (non-nominal): a multi-homed backend resolves once per interface,
-    // at two different addresses — the id says it is one machine, and listing it
-    // twice would have the scan repair the same entry twice.
-    #[test]
-    fn test_is_new_find_rejects_the_same_id_at_another_address() {
-        let found = vec![service(Some("salon-id"), "http://192.168.1.107:4000")];
-        assert!(!is_new_find(
-            &found,
-            &service(Some("salon-id"), "http://10.0.0.5:4000")
-        ));
-    }
-
-    // Criterion: two genuinely different backends are both listed — including two
-    // that advertise no id at all, which then only differ by address.
-    #[test]
-    fn test_is_new_find_accepts_a_second_backend() {
-        let found = vec![service(Some("salon-id"), "http://192.168.1.107:4000")];
-        assert!(is_new_find(
-            &found,
-            &service(Some("bureau-id"), "http://192.168.1.42:4000")
-        ));
-        assert!(
-            is_new_find(&found, &service(None, "http://192.168.1.42:4000")),
-            "a service with no id is matched on its address alone"
-        );
-        let idless = vec![service(None, "http://192.168.1.107:4000")];
-        assert!(
-            is_new_find(&idless, &service(None, "http://192.168.1.42:4000")),
-            "two id-less backends are told apart by their addresses"
-        );
-        assert!(is_new_find(&[], &service(None, "http://192.168.1.42:4000")));
-    }
-
-    // Criterion: the scan is bounded (~5 s) so it cannot hold the settings page.
-    #[test]
-    fn test_browse_timeout_is_bounded_and_short() {
-        assert!(
-            BROWSE_TIMEOUT >= Duration::from_secs(1) && BROWSE_TIMEOUT <= Duration::from_secs(10),
-            "the browse must be bounded and short, got {BROWSE_TIMEOUT:?}"
-        );
-    }
-
-    // Criterion (non-nominal): "no backend found" is a neutral state, never an
-    // error — the error type has no variant for it, so an empty scan can only be
-    // reported as `Ok(vec![])`.
-    #[test]
-    fn test_discovery_error_has_no_variant_for_an_empty_scan() {
-        let unsupported = DiscoveryError::Unsupported.to_string();
-        assert!(
-            !unsupported.is_empty(),
-            "the disabled case must explain itself in the error card"
-        );
-        assert_eq!(
-            DiscoveryError::Browse("socket bind failed".to_string()).to_string(),
-            "socket bind failed",
-            "a browse failure must surface its own detail"
-        );
-    }
-}
+mod tests;

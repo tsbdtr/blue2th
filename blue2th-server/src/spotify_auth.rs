@@ -157,29 +157,47 @@ pub fn parse_now_playing(body: &str) -> NowPlaying {
         album: Option<Album>,
     }
     #[derive(Deserialize)]
+    struct PlayerDevice {
+        volume_percent: Option<u64>,
+    }
+    #[derive(Deserialize)]
     struct Player {
         #[serde(default)]
         is_playing: bool,
         progress_ms: Option<u64>,
         item: Option<Item>,
+        device: Option<PlayerDevice>,
     }
 
     match serde_json::from_str::<Player>(body) {
-        Ok(player) => match player.item {
-            Some(item) => NowPlaying {
-                state: if player.is_playing {
-                    NowPlayingState::Playing
-                } else {
-                    NowPlayingState::Paused
+        Ok(player) => {
+            // Read whether or not a track is loaded: the restore after a
+            // respawn (#58) needs the level of an idle device too.
+            let volume_percent = player
+                .device
+                .and_then(|d| d.volume_percent)
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|v| *v <= 100);
+            match player.item {
+                Some(item) => NowPlaying {
+                    state: if player.is_playing {
+                        NowPlayingState::Playing
+                    } else {
+                        NowPlayingState::Paused
+                    },
+                    title: item.name,
+                    artist: item.artists.into_iter().find_map(|a| a.name),
+                    album: item.album.and_then(|a| a.name),
+                    progress_ms: player.progress_ms,
+                    duration_ms: item.duration_ms,
+                    volume_percent,
                 },
-                title: item.name,
-                artist: item.artists.into_iter().find_map(|a| a.name),
-                album: item.album.and_then(|a| a.name),
-                progress_ms: player.progress_ms,
-                duration_ms: item.duration_ms,
-            },
-            // No track loaded (e.g. `{}`): treat as idle.
-            None => idle_now_playing(),
+                // No track loaded (e.g. `{}`): treat as idle.
+                None => NowPlaying {
+                    volume_percent,
+                    ..idle_now_playing()
+                },
+            }
         },
         // A malformed body is treated as idle rather than propagated.
         Err(_) => idle_now_playing(),
@@ -195,6 +213,7 @@ fn idle_now_playing() -> NowPlaying {
         album: None,
         progress_ms: None,
         duration_ms: None,
+        volume_percent: None,
     }
 }
 
@@ -227,7 +246,7 @@ fn load_refresh_token(path: Option<&std::path::Path>) -> Option<String> {
 /// to the caller, which logs them: losing persistence must never break playback.
 fn save_refresh_token(path: &std::path::Path, refresh_token: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::state_store::ensure_state_dir(parent)?;
     }
     let body = serde_json::json!({ "refresh_token": refresh_token }).to_string();
     std::fs::write(path, body)?;
@@ -269,6 +288,15 @@ pub fn find_device(body: &str, name: &str) -> Option<Device> {
                     .unwrap_or(false),
             })
         })
+}
+
+/// The `Retry-After` header of a 429, in seconds, when it carries one.
+fn retry_after_seconds(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
 }
 
 /// Map a Spotify Web API HTTP status (and optional `Retry-After`) to a typed
@@ -634,11 +662,35 @@ impl SpotifyAuth {
         if status.is_success() {
             return Ok(());
         }
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
+        let retry_after = retry_after_seconds(&response);
+        Err(map_api_status(status.as_u16(), retry_after))
+    }
+
+    /// Set the Connect level of the backend's own device (#58), in `0..=100`:
+    /// `PUT /me/player/volume`. Like [`SpotifyAuth::transport`], it rejects with
+    /// [`SpotifyApiError::NotConnected`] before any network call when no tokens
+    /// are held, and targets the backend's device by name rather than whatever
+    /// is active — the level is `librespot`'s, not the phone's.
+    pub async fn set_volume(&mut self, percent: u8) -> Result<(), SpotifyApiError> {
+        let token = self.valid_access_token().await?;
+        let device = self.blue2th_device().await?;
+        let url = format!(
+            "{API_BASE}/me/player/volume?volume_percent={percent}&device_id={}",
+            device.id
+        );
+        let response = self
+            .client
+            .put(&url)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_LENGTH, 0)
+            .send()
+            .await
+            .map_err(|e| SpotifyApiError::Exchange(e.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let retry_after = retry_after_seconds(&response);
         Err(map_api_status(status.as_u16(), retry_after))
     }
 
@@ -708,11 +760,7 @@ impl SpotifyAuth {
             return Ok(idle_now_playing());
         }
         if !status.is_success() {
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
+            let retry_after = retry_after_seconds(&response);
             return Err(map_api_status(status.as_u16(), retry_after));
         }
         let body = response
@@ -730,367 +778,4 @@ impl Default for SpotifyAuth {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use blue2th_proto::NowPlayingState;
-
-    // Criterion: `pkce_challenge(verifier)` yields base64url(sha256(verifier)) with
-    // no padding — the RFC 7636 Appendix B known vector.
-    #[test]
-    fn test_pkce_challenge_matches_known_vector() {
-        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-        assert_eq!(pkce_challenge(verifier), expected);
-    }
-
-    // Criterion: the PKCE challenge carries no base64 padding (`=`).
-    #[test]
-    fn test_pkce_challenge_has_no_padding() {
-        assert!(!pkce_challenge("some-verifier-value-1234567890").contains('='));
-    }
-
-    // Criterion: `build_authorize_url` targets accounts.spotify.com/authorize with
-    // response_type=code and code_challenge_method=S256.
-    #[test]
-    fn test_build_authorize_url_has_authorize_endpoint_and_pkce_params() {
-        let url = build_authorize_url(
-            "client-123",
-            "blue2th://spotify-callback",
-            "challenge-xyz",
-            SPOTIFY_SCOPES,
-            "state-abc",
-        );
-        assert!(
-            url.contains("accounts.spotify.com/authorize"),
-            "url must target the authorize endpoint: {url}"
-        );
-        assert!(
-            url.contains("response_type=code"),
-            "url must request an authorization code: {url}"
-        );
-        assert!(
-            url.contains("code_challenge_method=S256"),
-            "url must use the S256 PKCE method: {url}"
-        );
-    }
-
-    // Criterion: `build_authorize_url` embeds the client id, challenge and state.
-    #[test]
-    fn test_build_authorize_url_embeds_client_id_challenge_and_state() {
-        let url = build_authorize_url(
-            "client-123",
-            "blue2th://spotify-callback",
-            "challenge-xyz",
-            SPOTIFY_SCOPES,
-            "state-abc",
-        );
-        assert!(
-            url.contains("client-123"),
-            "url must carry the client id: {url}"
-        );
-        assert!(
-            url.contains("challenge-xyz"),
-            "url must carry the challenge: {url}"
-        );
-        assert!(
-            url.contains("state-abc"),
-            "url must carry the CSRF state: {url}"
-        );
-    }
-
-    // Criterion: `build_authorize_url` URL-encodes the custom-scheme redirect uri
-    // (the `:` / `/` must not appear raw in the query).
-    #[test]
-    fn test_build_authorize_url_encodes_redirect_uri() {
-        let url = build_authorize_url(
-            "client-123",
-            "blue2th://spotify-callback",
-            "challenge-xyz",
-            SPOTIFY_SCOPES,
-            "state-abc",
-        );
-        assert!(
-            url.contains("blue2th%3A%2F%2Fspotify-callback"),
-            "redirect uri must be URL-encoded: {url}"
-        );
-    }
-
-    // Criterion: a playing `/me/player` fixture maps to a Playing NowPlaying with
-    // title, artist, progress and duration.
-    #[test]
-    fn test_parse_now_playing_maps_playing_fixture() {
-        let body = r#"{
-            "is_playing": true,
-            "progress_ms": 12000,
-            "item": {
-                "name": "Song",
-                "duration_ms": 210000,
-                "artists": [{ "name": "Artist" }],
-                "album": { "name": "Album" }
-            }
-        }"#;
-        let np = parse_now_playing(body);
-        assert_eq!(np.state, NowPlayingState::Playing);
-        assert_eq!(np.title.as_deref(), Some("Song"));
-        assert_eq!(np.artist.as_deref(), Some("Artist"));
-        assert_eq!(np.progress_ms, Some(12_000));
-        assert_eq!(np.duration_ms, Some(210_000));
-    }
-
-    // Criterion: a paused `/me/player` fixture maps to a Paused NowPlaying.
-    #[test]
-    fn test_parse_now_playing_maps_paused_fixture() {
-        let body = r#"{
-            "is_playing": false,
-            "progress_ms": 3000,
-            "item": {
-                "name": "Track",
-                "duration_ms": 180000,
-                "artists": [{ "name": "Band" }],
-                "album": { "name": "Record" }
-            }
-        }"#;
-        let np = parse_now_playing(body);
-        assert_eq!(np.state, NowPlayingState::Paused);
-        assert_eq!(np.title.as_deref(), Some("Track"));
-    }
-
-    // Criterion: an empty body (Web API 204 / no active device) maps to Idle.
-    #[test]
-    fn test_parse_now_playing_empty_body_is_idle() {
-        let np = parse_now_playing("");
-        assert_eq!(np.state, NowPlayingState::Idle);
-        assert_eq!(np.title, None);
-        assert_eq!(np.artist, None);
-    }
-
-    // Edge case: a 200 body with no `item` (Web API returns `{}` when nothing is
-    // loaded / no active device) maps to Idle rather than a title-less Playing.
-    #[test]
-    fn test_parse_now_playing_no_item_is_idle() {
-        let np = parse_now_playing("{}");
-        assert_eq!(np.state, NowPlayingState::Idle);
-        assert_eq!(np.title, None);
-        assert_eq!(np.artist, None);
-    }
-
-    // Edge case: a malformed body is treated as Idle rather than propagated as an
-    // error, so a transient bad payload never breaks the now-playing SSE feed.
-    #[test]
-    fn test_parse_now_playing_malformed_body_is_idle() {
-        let np = parse_now_playing("not json at all");
-        assert_eq!(np.state, NowPlayingState::Idle);
-    }
-
-    // Criterion: `needs_refresh` is true once `now` is past `expires_at`.
-    #[test]
-    fn test_needs_refresh_true_when_expired() {
-        assert!(needs_refresh(100, 200, 10));
-    }
-
-    // Criterion: `needs_refresh` is true within the skew window before expiry.
-    #[test]
-    fn test_needs_refresh_true_within_skew_window() {
-        // Expires at 100, now 95, skew 10 -> 95 + 10 >= 100 -> true.
-        assert!(needs_refresh(100, 95, 10));
-    }
-
-    // Criterion: `needs_refresh` is false while the token is comfortably valid.
-    #[test]
-    fn test_needs_refresh_false_when_comfortably_valid() {
-        assert!(!needs_refresh(1000, 100, 30));
-    }
-
-    // Criterion: 401 maps to Unauthorized (reauth / Disconnected).
-    #[test]
-    fn test_map_api_status_401_is_unauthorized() {
-        assert!(matches!(
-            map_api_status(401, None),
-            SpotifyApiError::Unauthorized
-        ));
-    }
-
-    // Criterion: the blue2th-PC device is resolved by name, with its id and
-    // active flag, so transport can target it instead of the active device.
-    #[test]
-    fn test_find_device_resolves_blue2th_pc_by_name() {
-        let body = r#"{"devices":[
-            {"id":"phone-id","name":"Pixel 7","is_active":true,"type":"Smartphone"},
-            {"id":"pc-id","name":"blue2th-PC","is_active":false,"type":"Computer"}
-        ]}"#;
-        assert_eq!(
-            find_device(body, SPOTIFY_DEVICE_NAME),
-            Some(Device {
-                id: "pc-id".to_string(),
-                is_active: false,
-            })
-        );
-    }
-
-    // Criterion: an active blue2th-PC is reported as such, so no needless
-    // playback transfer is issued before the command.
-    #[test]
-    fn test_find_device_reports_active_device() {
-        let body = r#"{"devices":[{"id":"pc-id","name":"blue2th-PC","is_active":true}]}"#;
-        assert_eq!(
-            find_device(body, SPOTIFY_DEVICE_NAME),
-            Some(Device {
-                id: "pc-id".to_string(),
-                is_active: true,
-            })
-        );
-    }
-
-    // Criterion: blue2th-PC absent from the list (librespot not running) yields
-    // None, which the caller maps to BackendNotRunning rather than guessing.
-    #[test]
-    fn test_find_device_absent_is_none() {
-        let body = r#"{"devices":[{"id":"phone-id","name":"Pixel 7","is_active":true}]}"#;
-        assert_eq!(find_device(body, SPOTIFY_DEVICE_NAME), None);
-    }
-
-    // Criterion: a device still initialising carries a null id and cannot be
-    // targeted; a malformed body must not panic either.
-    #[test]
-    fn test_find_device_null_id_or_malformed_body_is_none() {
-        let null_id = r#"{"devices":[{"id":null,"name":"blue2th-PC","is_active":false}]}"#;
-        assert_eq!(find_device(null_id, SPOTIFY_DEVICE_NAME), None);
-        assert_eq!(find_device("not json", SPOTIFY_DEVICE_NAME), None);
-        assert_eq!(find_device("{}", SPOTIFY_DEVICE_NAME), None);
-    }
-
-    // Criterion (phase 6.2): the Web API device lookup uses the *configured*
-    // name. A driver that never got configured still searches for the default.
-    #[test]
-    fn test_device_name_defaults_to_the_spotify_device_name() {
-        let auth = SpotifyAuth::with_config(None, "blue2th://spotify-callback".to_string());
-        assert_eq!(auth.device_name(), SPOTIFY_DEVICE_NAME);
-    }
-
-    // Criterion (phase 6.2): once the app renames the backend, the lookup follows.
-    // This is the 412 trap: `librespot` advertises `Salon` while a hard-coded
-    // lookup still searches for `blue2th-PC`, and transport silently fails.
-    #[test]
-    fn test_device_lookup_follows_the_configured_name() {
-        let mut auth = SpotifyAuth::with_config(None, "blue2th://spotify-callback".to_string());
-        auth.set_device_name("Salon");
-        assert_eq!(auth.device_name(), "Salon");
-
-        // What librespot advertises after the rename: only `Salon` is there.
-        let body = r#"{"devices":[
-            {"id":"phone-id","name":"Pixel 7","is_active":true,"type":"Smartphone"},
-            {"id":"pc-id","name":"Salon","is_active":false,"type":"Computer"}
-        ]}"#;
-        assert_eq!(
-            find_device(body, auth.device_name()),
-            Some(Device {
-                id: "pc-id".to_string(),
-                is_active: false,
-            }),
-            "the lookup must find the renamed Connect device"
-        );
-        assert_eq!(
-            find_device(body, SPOTIFY_DEVICE_NAME),
-            None,
-            "the constant must no longer be what transport searches for"
-        );
-    }
-
-    // Criterion: a saved refresh token is read back, so a server restart restores
-    // Connected instead of sending the user through the browser again.
-    #[test]
-    fn test_refresh_token_round_trips_through_the_store() {
-        let path = std::env::temp_dir()
-            .join("blue2th-test-token-roundtrip")
-            .join(TOKEN_STORE_FILE);
-        let _ = std::fs::remove_file(&path);
-
-        save_refresh_token(&path, "AQD-refresh-token").expect("save the refresh token");
-        assert_eq!(
-            load_refresh_token(Some(&path)),
-            Some("AQD-refresh-token".to_string())
-        );
-
-        // The credential must not be world-readable.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&path)
-                .expect("stat the token store")
-                .permissions()
-                .mode();
-            assert_eq!(
-                mode & 0o077,
-                0,
-                "token store must be owner-only, got {mode:o}"
-            );
-        }
-        let _ = std::fs::remove_file(&path);
-    }
-
-    // Criterion: a missing, empty or malformed store reads as "not logged in"
-    // rather than failing startup.
-    #[test]
-    fn test_load_refresh_token_tolerates_missing_or_malformed_store() {
-        let dir = std::env::temp_dir().join("blue2th-test-token-malformed");
-        std::fs::create_dir_all(&dir).expect("create the test dir");
-        let missing = dir.join("absent.json");
-        let _ = std::fs::remove_file(&missing);
-        assert_eq!(load_refresh_token(Some(&missing)), None);
-        assert_eq!(load_refresh_token(None), None);
-
-        let malformed = dir.join("malformed.json");
-        std::fs::write(&malformed, "not json").expect("write the malformed store");
-        assert_eq!(load_refresh_token(Some(&malformed)), None);
-
-        let empty = dir.join("empty.json");
-        std::fs::write(&empty, r#"{"refresh_token":""}"#).expect("write the empty store");
-        assert_eq!(load_refresh_token(Some(&empty)), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // Criterion: an explicitly configured driver never touches the disk, so tests
-    // can neither read nor delete the real credential.
-    #[test]
-    fn test_with_config_driver_has_no_token_store() {
-        let auth = SpotifyAuth::with_config(Some("id".to_string()), "blue2th://cb".to_string());
-        assert!(auth.store.is_none(), "with_config must stay off-disk");
-    }
-
-    // Criterion: an unconfigured driver refuses every OAuth path up front.
-    #[test]
-    fn test_authorize_url_without_client_id_is_not_configured() {
-        let mut auth = SpotifyAuth::with_config(None, DEFAULT_REDIRECT_URI.to_string());
-        assert!(matches!(
-            auth.authorize_url(),
-            Err(SpotifyApiError::NotConfigured)
-        ));
-    }
-
-    // Criterion: 403 maps to PremiumRequired.
-    #[test]
-    fn test_map_api_status_403_is_premium_required() {
-        assert!(matches!(
-            map_api_status(403, None),
-            SpotifyApiError::PremiumRequired
-        ));
-    }
-
-    // Criterion: 404 / no device maps to NoActiveDevice.
-    #[test]
-    fn test_map_api_status_404_is_no_active_device() {
-        assert!(matches!(
-            map_api_status(404, None),
-            SpotifyApiError::NoActiveDevice
-        ));
-    }
-
-    // Criterion: 429 maps to RateLimited carrying the Retry-After seconds.
-    #[test]
-    fn test_map_api_status_429_is_rate_limited_with_retry_after() {
-        assert!(matches!(
-            map_api_status(429, Some(5)),
-            SpotifyApiError::RateLimited(Some(5))
-        ));
-    }
-}
+mod tests;
