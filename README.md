@@ -125,9 +125,13 @@ a pre-commit hook and a Conventional Commits check. Every change reaches
 [`docs/RELEASING.md`](docs/RELEASING.md) says how a release is made and how to
 verify one.
 
-BlueZ, PipeWire and `librespot` are not testable in CI: the pure logic is
-unit-tested, the hardware boundary is checked by hand. That is a stated
-philosophy, not a gap.
+`scripts/e2e.sh` drives the browser frontend, served by the real server, in a
+headless Chromium. It needs `podman` and `dx`, and runs in a container without
+network: BlueZ is mocked there and the speakers are PipeWire sinks, so yours are
+not touched. CI runs it on every pull request.
+
+Real Bluetooth, a real speaker and `librespot` are not testable in CI: that part
+is checked by hand. That is a stated philosophy, not a gap.
 
 **For contributors who use Claude or another coding assistant**: the repository
 ships its own instructions. [`CLAUDE.md`](CLAUDE.md) holds the project's rules —

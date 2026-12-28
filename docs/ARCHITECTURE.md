@@ -576,9 +576,9 @@ The native client's TLS runs on `rustls` with `ring`, whose build script
 compiles C for the target: the Android lint (`scripts/clippy.sh`) needs the
 NDK's compiler, although clippy links nothing.
 
-Two things the app is not: a Bluetooth controller, and a test subject. Dioxus
-components are not test-runnable here, so what is rendered is specified in
-writing and checked on the phone.
+The app is not a Bluetooth controller, and `cargo test` does not run its Dioxus
+components: what the phone renders is specified in writing and checked on the
+phone. The browser build is driven end to end instead (below).
 
 ## Testing philosophy
 
@@ -589,6 +589,14 @@ models take the live state as a slice, the audio module hides PipeWire behind
 one interface. A test whose name is the claim beats a comment that states a
 fact, and an empty value is guarded explicitly wherever a prefix or a substring
 is compared; both rules, and the defects that taught them, are in `CLAUDE.md`.
+
+`scripts/e2e.sh` covers the browser frontend and the real server together (#49),
+in a container without network. The fakes sit outside our code, where the
+hardware is: `python-dbusmock` answers as BlueZ on a D-Bus of its own, a speaker
+is a loopback sink named as PipeWire names a Bluetooth one, `librespot` is a stub
+on `PATH`. PipeWire and WirePlumber are the real ones, so a scenario judges
+playback by what each speaker receives. It does not cover the radio, codecs,
+latency or volume, nor Spotify.
 
 ## Known limits
 

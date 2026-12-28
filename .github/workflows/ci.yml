@@ -143,6 +143,62 @@ jobs:
       - name: Check the bundle
         run: scripts/check-web-bundle.sh target/dx/blue2th-frontend/release/web/public "$RUNNER_TEMP/dx-web.log"
 
+      # For the `e2e` job: the bundle it drives is the one checked here.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blue2th-web
+          path: target/dx/blue2th-frontend/release/web/public
+          if-no-files-found: error
+          retention-days: 1
+
+  # The browser frontend, served by the real server and driven in Chromium
+  # (#49). scripts/e2e.sh is what a developer runs too: it builds the container
+  # that stands for the PC, with a mocked BlueZ and a real PipeWire.
+  e2e:
+    name: "Frontend: end-to-end tests"
+    runs-on: ubuntu-latest
+    needs: web
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # What building the server needs; the `quality` job says why for each.
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            clang
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: blue2th-web
+          path: ${{ runner.temp }}/web
+
+      - name: End-to-end tests
+        env:
+          E2E_WEB_DIR: ${{ runner.temp }}/web
+        run: scripts/e2e.sh
+
+      # The trace of each failed scenario, its screenshot and the log of each
+      # part: `npx playwright show-trace trace.zip` replays it.
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: e2e-failures
+          path: target/e2e
+          if-no-files-found: ignore
+          retention-days: 7
+
   scripts:
     name: "Release scripts: shell tests"
     runs-on: ubuntu-latest

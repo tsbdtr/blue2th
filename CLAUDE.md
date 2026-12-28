@@ -107,6 +107,27 @@ it from `blue2th-frontend/tailwind.css` on every Android build.
 `asset!("/assets/tailwind.css")` fails at macro expansion — without it a fresh clone
 could not even run `cargo test`. Never commit that file.
 
+When the **browser** frontend changed, or a route it calls, also run it end to end
+(#49):
+
+```bash
+scripts/e2e.sh                  # every scenario
+scripts/e2e.sh -g "lost speaker" # Playwright's own arguments pass through
+```
+
+It serves the release bundle from the real `blue2th-server` and drives it in
+headless Chromium, inside one container without network: BlueZ is mocked at the
+D-Bus boundary (`e2e/stack/bluez.py`), PipeWire and WirePlumber are real, and
+nothing of the PC is reachable. It needs `podman` and `dx`. The CI `e2e` job runs
+the same script. On a failure, `target/e2e/` holds the trace, a screenshot and
+the log of each part.
+
+**No test mode in the application for its sake**: a scenario needing one belongs
+at the D-Bus or PipeWire boundary, in `e2e/stack/`. The scenarios find controls by
+their French text or accessible name, so rewording a label means updating
+`e2e/tests/page.ts`. Tests are never retried: one that passes the second time is
+a defect.
+
 ### After a Dioxus / `dx` upgrade — re-diff the frozen Android files
 
 `blue2th-frontend/android/AndroidManifest.xml` and
