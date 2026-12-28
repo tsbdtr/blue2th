@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "blue2th-frontend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blue2th-proto",
  "dioxus",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "blue2th-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hmac",
  "serde",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "blue2th-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-stream",
  "axum",
@@ -7694,7 +7694,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "syn 2.0.117",
