@@ -46,7 +46,7 @@ spdx-header = "deny"
 # cannot be retracted, so the guard is worth its three lines. Should `blue2th-proto`
 # ever need publishing, override both keys on that crate alone.
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT OR Apache-2.0"
 publish = false
 

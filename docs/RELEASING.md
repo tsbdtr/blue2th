@@ -32,9 +32,12 @@ Three rulesets, with no bypass actor on the branches — on a solo repository a
 bypass is the same as no rule:
 
 - **`develop`** and **`main`**: a pull request is required, merged with a merge
-  commit; the five CI checks must pass (`fmt, clippy, test`, the SPDX header,
-  the release scripts' shell tests, `cargo deny`, the PR title); force pushes
-  and deletion are blocked. A direct push is refused with `GH013`.
+  commit; the required CI checks must pass (`fmt, clippy, test`, the SPDX header,
+  the release scripts' shell tests, `cargo deny`, the PR title, the browser build,
+  the end-to-end tests); force pushes and deletion are blocked. A direct push is
+  refused with `GH013`. The browser build is required on its own because the
+  end-to-end tests depend on it: when it fails they are skipped, and GitHub lets
+  a skipped check through.
 - **Tags `v*`**: nobody deletes or moves a release tag, and only the repository
   owner creates one. A release that needs redoing is a new patch version, never
   a re-pointed tag: once public, someone may already have downloaded it.

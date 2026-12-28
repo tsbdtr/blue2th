@@ -199,11 +199,30 @@ once while the unit is stopped: the banner goes to the journal otherwise, where
 
 Extract the new release next to the old one, point the link at it (the same
 commands as above), and restart; the old directory can then go. The state
-directory is kept, so the phone stays paired and the offsets survive. The app
+directory is kept, so the phone stays paired and the offsets survive, unless a
+section below says otherwise for the version you come from. The app
 and the backend check each other's protocol version on every contact: an
 *incompatible* status on the phone means one side is behind — the message says
 which. In a browser, the message says to reload the page, which comes from the
 backend and so matches it again.
+
+### From v0.1.0
+
+- **Update the app and the backend together.** Their protocols do not overlap:
+  one side left at v0.1.0 shows as *incompatible*. Install the app over the
+  old one, without uninstalling it.
+- **Close the state directory**, which v0.1.0 created readable by other users.
+  The backend now refuses to start on it, and prints this command:
+  ```bash
+  chmod 700 ~/.local/state/blue2th
+  ```
+- **Pair the phone again.** The API is served over HTTPS, and the phone has to
+  learn the backend's key: start with `blue2th-server --pair`, then scan the
+  code or type it. The offsets survive.
+- **Replace `BLUE2TH_BIND` with `--bind <host:port>`**, in a service unit too. A
+  release build no longer reads the variable.
+
+v0.1.0 also made its combined sink the default one: the next section applies.
 
 ### From a version that made `blue2th_combined` the default sink
 

@@ -26,7 +26,7 @@ flowchart LR
     S1(("🔊 Speaker 1"))
     S2(("🔊 Speaker 2"))
 
-    UI -- "HTTP over the LAN<br/>(paired, bearer token)" --> API
+    UI -- "HTTPS over the LAN<br/>(paired, bearer token)" --> API
     UI -- "Web API<br/>(OAuth + PKCE)" --> SP
     SP -- "Spotify Connect stream" --> LS
     LS --> PW
@@ -97,7 +97,7 @@ PipeWire through its native API (`libpipewire-0.3`) since #79. The interface
 is still the prototype's, with a redesign under way. It does what it says;
 expect rough edges around it.
 
-Version 0.1.0. Everything the design describes is shipped and validated on
+Version 0.2.0. Everything the design describes is shipped and validated on
 hardware: discovery, connection, playback to one speaker, fan-out to two,
 Spotify. What remains is robustness work — reconnection, background reliability
 on Android, speaker calibration.
