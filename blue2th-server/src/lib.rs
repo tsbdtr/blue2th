@@ -75,9 +75,10 @@ pub struct AppState {
     /// message at a time (#147). Nothing is held while a message waits: the
     /// handle sends, and the caller's task is suspended until the answer.
     router: RouterHandle,
-    /// The user's playback-target selection (0–2 speakers + offsets). `/play`
-    /// derives its routing mode from this; an empty selection (`Idle`) is
-    /// rejected with a 4xx so a stream never starts with nowhere to go.
+    /// The user's playback-target selection: up to [`targets::MAX_TARGETS`]
+    /// speakers, with their offsets. `/play` derives its routing mode from this;
+    /// an empty selection (`Idle`) is rejected with a 4xx so a stream never
+    /// starts with nowhere to go.
     targets: Arc<Mutex<SpeakerTargets>>,
     /// Addresses of the currently connected speakers, kept in sync by
     /// `connect`/`disconnect`/`devices`/`scan`. Used to validate a `select`
