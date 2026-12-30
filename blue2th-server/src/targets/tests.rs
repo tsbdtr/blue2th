@@ -9,6 +9,24 @@ fn connected(addrs: &[&str]) -> Vec<String> {
 const A: &str = "AA:BB:CC:DD:EE:FF";
 const B: &str = "11:22:33:44:55:66";
 const C: &str = "99:88:77:66:55:44";
+const D: &str = "22:33:44:55:66:77";
+const E: &str = "DD:EE:FF:00:11:22";
+const F: &str = "55:44:33:22:11:00";
+
+/// A selection the user made by hand: `addrs` picked in that order, with all six
+/// speakers connected, so that only the limit can refuse one.
+fn picked(addrs: &[&str]) -> SpeakerTargets {
+    let mut targets = SpeakerTargets::new();
+    for (index, addr) in addrs.iter().enumerate() {
+        assert_eq!(
+            targets.select(addr, &connected(&[A, B, C, D, E, F])),
+            Ok(()),
+            "speaker number {} must be accepted",
+            index + 1
+        );
+    }
+    targets
+}
 
 // Criterion: a connected speaker can be selected as a playback target.
 #[test]
@@ -31,20 +49,44 @@ fn test_select_non_connected_speaker_is_rejected() {
     assert!(targets.speakers().is_empty());
 }
 
-// Criterion: at most two speakers can be selected; selecting a third is rejected.
+// Criterion (#227): five connected speakers can be selected, and the selection
+// lists them in selection order — picked here in neither the address order nor
+// the connected one.
 #[test]
-fn test_select_third_speaker_exceeds_cap() {
-    let mut targets = SpeakerTargets::new();
-    targets
-        .select(A, &connected(&[A, B, C]))
-        .expect("select first");
-    targets
-        .select(B, &connected(&[A, B, C]))
-        .expect("select second");
-    let result = targets.select(C, &connected(&[A, B, C]));
+fn test_select_five_speakers_lists_them_in_selection_order() {
+    let targets = picked(&[C, A, E, B, D]);
+    assert_eq!(selected(&targets), connected(&[C, A, E, B, D]));
+}
+
+// Criterion (#227): a sixth connected speaker is refused; the five are unchanged.
+// The sixth is connected and not selected yet, so nothing but the cap refuses it.
+#[test]
+fn test_select_sixth_speaker_exceeds_cap() {
+    let mut targets = picked(&[A, B, C, D, E]);
+    let result = targets.select(F, &connected(&[A, B, C, D, E, F]));
     assert_eq!(result, Err(SelectError::CapExceeded));
-    // Selection unchanged: still exactly the first two.
-    assert_eq!(targets.speakers().len(), 2);
+    // Selection unchanged: still exactly the first five.
+    assert_eq!(selected(&targets), connected(&[A, B, C, D, E]));
+}
+
+// Criterion (#227): re-selecting an already-selected speaker with five selected is
+// accepted — the idempotence check comes before the cap — and adds no duplicate.
+#[test]
+fn test_reselect_at_the_cap_is_idempotent() {
+    let mut targets = picked(&[A, B, C, D, E]);
+    let result = targets.select(C, &connected(&[A, B, C, D, E, F]));
+    assert_eq!(result, Ok(()));
+    assert_eq!(selected(&targets), connected(&[A, B, C, D, E]));
+}
+
+// Criterion (#227): with five selected, a speaker that is not connected is refused
+// as not connected — both reasons hold, and the connection is the one reported.
+#[test]
+fn test_select_non_connected_speaker_at_the_cap_is_not_connected() {
+    let mut targets = picked(&[A, B, C, D, E]);
+    let result = targets.select(F, &connected(&[A, B, C, D, E]));
+    assert_eq!(result, Err(SelectError::NotConnected));
+    assert_eq!(selected(&targets), connected(&[A, B, C, D, E]));
 }
 
 // Criterion: selecting an already-selected speaker is idempotent (no duplicate).
@@ -109,6 +151,19 @@ fn test_routing_mode_combined_with_two_targets() {
     targets.select(A, &connected(&[A, B])).expect("select A");
     targets.select(B, &connected(&[A, B])).expect("select B");
     assert_eq!(targets.routing_mode(), RoutingMode::Combined);
+}
+
+// Criterion (#227): the routing mode is Combined for any selection of two to five.
+#[test]
+fn test_routing_mode_combined_from_two_to_five_targets() {
+    let five = [A, B, C, D, E];
+    for count in 2..=5 {
+        assert_eq!(
+            picked(&five[..count]).routing_mode(),
+            RoutingMode::Combined,
+            "{count} speakers selected"
+        );
+    }
 }
 
 // Criterion: when a selected target disconnects, it is dropped and the routing
@@ -585,21 +640,30 @@ fn test_reselect_does_not_duplicate_the_intent() {
 }
 
 // Criterion: a rejected `select` records nothing — a speaker that is not
-// connected, or one over the cap, must not leave an intent behind.
+// connected, or a sixth one over the cap (#227), must not leave an intent behind.
 #[test]
 fn test_rejected_select_records_no_intent() {
-    let mut targets = SpeakerTargets::new();
+    let mut empty = SpeakerTargets::new();
     assert_eq!(
-        targets.select(C, &connected(&[A])),
+        empty.select(C, &connected(&[A])),
         Err(SelectError::NotConnected)
     );
-    targets.select(A, &connected(&[A, B, C])).expect("select A");
-    targets.select(B, &connected(&[A, B, C])).expect("select B");
+    assert!(intent(&empty).is_empty(), "C was not connected");
+
+    let mut targets = picked(&[A, B, C, D, E]);
     assert_eq!(
-        targets.select(C, &connected(&[A, B, C])),
+        targets.select(F, &connected(&[A, B, C, D, E, F])),
         Err(SelectError::CapExceeded)
     );
-    assert_eq!(intent(&targets), vec![A.to_string(), B.to_string()]);
+    assert_eq!(intent(&targets), connected(&[A, B, C, D, E]));
+
+    // A slot is freed by a loss while the refused speaker is still connected: a
+    // recorded intent would bring it in here, without the user asking again.
+    targets.retain_connected(&connected(&[A, B, C, D, F]));
+    assert!(
+        targets.restorable(&connected(&[A, B, C, D, F])).is_empty(),
+        "F was refused, so it must not come back on its own"
+    );
 }
 
 // Criterion: `retain_connected` still prunes the selection but leaves the
@@ -710,38 +774,44 @@ fn test_restorable_skips_a_remembered_speaker_that_is_still_away() {
     );
 }
 
-// Criterion (non-nominal): restoration would exceed the two-speaker cap
+// Criterion (non-nominal): restoration would exceed the five-speaker cap
 // because the user picked another speaker meanwhile — the manual selection
 // wins, restoration is skipped entirely.
 #[test]
 fn test_restorable_never_evicts_a_manual_selection_at_the_cap() {
-    let mut targets = SpeakerTargets::new();
-    targets.select(A, &connected(&[A, B])).expect("select A");
-    targets.select(B, &connected(&[A, B])).expect("select B");
-    // B goes flat, and the user picks C instead: the cap is full again.
-    targets.retain_connected(&connected(&[A]));
-    targets.select(C, &connected(&[A, C])).expect("select C");
+    let mut targets = picked(&[A, B, C, D, E]);
+    // B goes flat, and the user picks F instead: the cap is full again.
+    targets.retain_connected(&connected(&[A, C, D, E]));
+    targets
+        .select(F, &connected(&[A, C, D, E, F]))
+        .expect("select F");
+    // B is remembered, connected again and not selected: only the cap is left
+    // to keep it out.
+    assert!(intent(&targets).contains(&B.to_string()));
 
     assert!(
-        targets.restorable(&connected(&[A, B, C])).is_empty(),
-        "the manual selection wins: restoration must never evict A or C"
+        targets
+            .restorable(&connected(&[A, B, C, D, E, F]))
+            .is_empty(),
+        "the manual selection wins: restoration must never evict one of the five"
     );
-    assert_eq!(selected(&targets), vec![A.to_string(), C.to_string()]);
+    assert_eq!(selected(&targets), connected(&[A, C, D, E, F]));
 }
 
 // Criterion: restoration fills the remaining slots only — with one slot free
 // and two remembered speakers back, only the first remembered one fits.
 #[test]
 fn test_restorable_fills_only_the_remaining_slots() {
-    let mut targets = SpeakerTargets::new();
-    targets.select(A, &connected(&[A, B])).expect("select A");
-    targets.select(B, &connected(&[A, B])).expect("select B");
-    // Both go flat, then the user picks C by hand while they are away.
-    targets.retain_connected(&connected(&[]));
-    targets.select(C, &connected(&[C])).expect("select C");
+    let mut targets = picked(&[A, B, C, D, E]);
+    // A and B go flat, then the user picks F by hand while they are away.
+    targets.retain_connected(&connected(&[C, D, E]));
+    targets
+        .select(F, &connected(&[C, D, E, F]))
+        .expect("select F");
 
     assert_eq!(
-        targets.restorable(&connected(&[A, B, C])),
+        // B is listed first: the remembered order decides, not the connected one.
+        targets.restorable(&connected(&[B, A, C, D, E, F])),
         vec![A.to_string()],
         "only one slot is free, so only the first remembered speaker fits"
     );
@@ -752,30 +822,24 @@ fn test_restorable_fills_only_the_remaining_slots() {
 // Restoration must still honour the cap, filling it in remembered order.
 #[test]
 fn test_restorable_caps_an_intent_longer_than_the_selection() {
-    let mut targets = SpeakerTargets::new();
-    targets.select(A, &connected(&[A, B])).expect("select A");
-    targets.select(B, &connected(&[A, B])).expect("select B");
-    // Both go flat, the user picks C meanwhile, then that one goes too:
-    // three addresses are wanted while none is selected.
+    let mut targets = picked(&[A, B, C, D, E]);
+    // All five go flat, the user picks F meanwhile, then that one goes too:
+    // six addresses are wanted while none is selected.
     targets.retain_connected(&connected(&[]));
-    targets.select(C, &connected(&[C])).expect("select C");
+    targets.select(F, &connected(&[F])).expect("select F");
     targets.retain_connected(&connected(&[]));
-    assert_eq!(
-        intent(&targets),
-        vec![A.to_string(), B.to_string(), C.to_string()]
-    );
+    assert_eq!(intent(&targets), connected(&[A, B, C, D, E, F]));
 
-    assert!(
-        targets.restore(&connected(&[A, B, C])),
-        "all three are back"
-    );
+    // Listed in reverse: the remembered order decides, not the connected one.
+    let all_back = connected(&[F, E, D, C, B, A]);
+    assert!(targets.restore(&all_back), "all six are back");
     assert_eq!(
         selected(&targets),
-        vec![A.to_string(), B.to_string()],
-        "only two may come back, and in remembered order"
+        connected(&[A, B, C, D, E]),
+        "only five may come back, and in remembered order"
     );
     assert!(
-        !targets.restore(&connected(&[A, B, C])),
+        !targets.restore(&all_back),
         "the cap is full: the leftover intent must not keep reporting a change"
     );
 }
@@ -878,21 +942,66 @@ fn test_restore_brings_both_speakers_back_in_one_change() {
     );
 }
 
-// Criterion (non-nominal): restoration never evicts a manual selection —
-// `restore` reports no change when the cap is already full.
+// Criterion (#227): a replaced speaker that comes back joins the selection — only
+// an explicit deselect makes the backend forget it. It joins after the speaker
+// that replaced it, and the caller is told to re-route once.
 #[test]
-fn test_restore_at_the_cap_changes_nothing() {
+fn test_restore_adds_a_replaced_speaker_that_comes_back() {
     let mut targets = SpeakerTargets::new();
     targets.select(A, &connected(&[A, B])).expect("select A");
     targets.select(B, &connected(&[A, B])).expect("select B");
+    // B goes flat, and the user picks C instead.
     targets.retain_connected(&connected(&[A]));
     targets.select(C, &connected(&[A, C])).expect("select C");
 
     assert!(
+        targets.restore(&connected(&[A, B, C])),
+        "B came back and a slot is free: the selection changed"
+    );
+    assert_eq!(selected(&targets), connected(&[A, C, B]));
+    assert!(
         !targets.restore(&connected(&[A, B, C])),
+        "a single change: the second call must be a no-op"
+    );
+}
+
+// Criterion (#227): the same holds for the addresses a store already remembers —
+// one written under the limit of two can list more than two, since a replaced
+// speaker stays in the intent.
+#[test]
+fn test_restore_brings_back_every_speaker_a_store_remembers() {
+    let path = store_path("more-than-two-remembered");
+    std::fs::write(
+        &path,
+        format!(r#"{{"offsets":{{"{B}":120}},"intended":["{A}","{B}","{C}"]}}"#),
+    )
+    .expect("write the store");
+
+    let mut targets = SpeakerTargets::with_store(Some(path.clone()));
+    assert!(
+        targets.restore(&connected(&[C, B, A])),
+        "all three are back"
+    );
+    assert_eq!(selected(&targets), connected(&[A, B, C]));
+
+    let _ = std::fs::remove_dir_all(path.parent().expect("store parent"));
+}
+
+// Criterion (non-nominal): restoration never evicts a manual selection —
+// `restore` reports no change when the cap is already full.
+#[test]
+fn test_restore_at_the_cap_changes_nothing() {
+    let mut targets = picked(&[A, B, C, D, E]);
+    targets.retain_connected(&connected(&[A, C, D, E]));
+    targets
+        .select(F, &connected(&[A, C, D, E, F]))
+        .expect("select F");
+
+    assert!(
+        !targets.restore(&connected(&[A, B, C, D, E, F])),
         "the cap is full: nothing may change, so nothing may be re-routed"
     );
-    assert_eq!(selected(&targets), vec![A.to_string(), C.to_string()]);
+    assert_eq!(selected(&targets), connected(&[A, C, D, E, F]));
 }
 
 // Criterion (non-nominal): an explicitly deselected speaker stays out when it

@@ -438,7 +438,7 @@ pub struct SpotifyVolumeRequest {
 
 /// A speaker selected as a playback target, with its per-speaker latency offset.
 ///
-/// Phase 4 (fan-out): the user picks up to two connected speakers and tunes each
+/// Phase 4 (fan-out): the user picks one or more connected speakers and tunes each
 /// one's offset (ms) to align them. The offset is an absolute additive delay
 /// applied as branch latency on the combined sink; the backend clamps it to
 /// `0..=750` ms.
@@ -463,14 +463,15 @@ pub enum RoutingMode {
     Idle,
     /// Exactly one target selected.
     Single,
-    /// Two targets selected.
+    /// Two or more targets selected.
     Combined,
 }
 
 /// Current playback-target selection returned by `GET /targets`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetsState {
-    /// Selected speakers (at most two) with their offsets.
+    /// Selected speakers, in selection order, with their offsets. The backend
+    /// limits how many there can be.
     pub speakers: Vec<SpeakerTarget>,
     /// Routing mode derived from the selection count.
     pub routing: RoutingMode,

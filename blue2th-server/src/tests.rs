@@ -188,6 +188,15 @@ fn test_spotify_no_speaker_selected_maps_to_bad_request() {
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
 }
 
+// Criterion (#227): a selection over the limit maps to a 400 that names the limit.
+// The app shows this message as is, so the whole text is pinned.
+#[test]
+fn test_select_cap_exceeded_maps_to_bad_request_naming_the_limit() {
+    let err: AppError = SelectError::CapExceeded.into();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(err.message, "at most 5 speakers can be selected");
+}
+
 // Criterion: a `NotFound` spawn error (`BackendMissing`) maps to a 500 with a
 // clear message ("Spotify backend unavailable").
 #[test]

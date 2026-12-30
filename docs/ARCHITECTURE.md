@@ -388,7 +388,7 @@ silent, and a second load that far after the first starts it (#75). Offsets are
 remembered by speaker address and restored when that speaker is selected
 again, across restarts.
 
-The selection is capped at two speakers. It separates the **intent** — the
+The selection is capped at five speakers. It separates the **intent** — the
 addresses the user asked to play on — from the live selection: losing a
 speaker's radio prunes the latter and leaves the former alone, so a returning
 speaker is re-selected without the user pressing anything, and only an explicit
