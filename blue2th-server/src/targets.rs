@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure playback-target selection model for phase 4 (fan-out to two speakers).
+//! Pure playback-target selection model for phase 4 (fan-out to several
+//! speakers).
 //!
 //! `SpeakerTargets` tracks which connected speakers the user picked as playback
-//! targets (capped at two), each speaker's latency offset, and derives the
+//! targets (capped at [`MAX_TARGETS`]), each speaker's latency offset, and derives the
 //! [`RoutingMode`] from the selection count. It performs **no I/O**: validation
 //! against the live connection state takes a slice of connected addresses passed
 //! by the route layer, and the actual PipeWire routing lives in `audio.rs`.
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 use blue2th_proto::{NowPlayingState, RoutingMode, SpeakerTarget, TargetsState};
 
 /// Maximum number of speakers that can be selected as playback targets at once.
-pub const MAX_TARGETS: usize = 2;
+pub const MAX_TARGETS: usize = 5;
 
 /// Inclusive upper bound for a per-speaker latency offset, in milliseconds.
 ///
@@ -209,7 +210,7 @@ fn save_store(
 pub enum SelectError {
     /// The address is not among the currently connected speakers.
     NotConnected,
-    /// Two speakers are already selected; the cap was exceeded.
+    /// [`MAX_TARGETS`] speakers are already selected; the cap was exceeded.
     CapExceeded,
 }
 
@@ -287,8 +288,8 @@ impl SpeakerTargets {
     }
 
     /// Select `addr` as a playback target. Rejects an address that is not in
-    /// `connected`, rejects a third selection (cap 2), and is idempotent for an
-    /// already-selected address. A freshly selected speaker starts at its
+    /// `connected`, rejects a selection beyond [`MAX_TARGETS`], and is idempotent
+    /// for an already-selected address. A freshly selected speaker starts at its
     /// remembered offset, or `0` when nothing was ever tuned for it.
     pub fn select(&mut self, addr: &str, connected: &[String]) -> Result<(), SelectError> {
         if self.speakers.iter().any(|s| s.address == addr) {
@@ -366,8 +367,8 @@ impl SpeakerTargets {
         self.routing_mode()
     }
 
-    /// Routing mode derived from the selection count: 0 → Idle, 1 → Single, 2 →
-    /// Combined.
+    /// Routing mode derived from the selection count: 0 → Idle, 1 → Single, two
+    /// or more → Combined.
     pub fn routing_mode(&self) -> RoutingMode {
         match self.speakers.len() {
             0 => RoutingMode::Idle,

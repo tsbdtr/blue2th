@@ -2140,7 +2140,7 @@ fn forget_backend_pause(state: &AppState) {
 }
 
 /// `POST /volume` — set the selected speakers' PipeWire sink volume (clamped),
-/// applied to every target sink so both stay in step and round-trip with
+/// applied to every target sink so they all stay in step and round-trip with
 /// `/playback`. An empty selection is rejected (4xx). A set superseded by a
 /// later one answers 200 with the current playback state (#147).
 async fn volume(
@@ -2797,7 +2797,8 @@ async fn disconnect(
 }
 
 /// `POST /devices/{addr}/select` — select a connected speaker as a playback
-/// target. Rejected (4xx) if it is not connected or the two-speaker cap is hit.
+/// target. Rejected (4xx) if it is not connected or the selection is
+/// already at [`targets::MAX_TARGETS`].
 async fn select_target(
     State(state): State<AppState>,
     Path(addr): Path<String>,
@@ -3140,9 +3141,10 @@ impl From<SelectError> for AppError {
             SelectError::NotConnected => {
                 AppError::bad_request("speaker is not connected".to_string())
             },
-            SelectError::CapExceeded => {
-                AppError::bad_request("at most two speakers can be selected".to_string())
-            },
+            SelectError::CapExceeded => AppError::bad_request(format!(
+                "at most {} speakers can be selected",
+                targets::MAX_TARGETS
+            )),
         }
     }
 }

@@ -102,8 +102,10 @@ hardware: discovery, connection, playback to one speaker, fan-out to two,
 Spotify. What remains is robustness work — reconnection, background reliability
 on Android, speaker calibration.
 
-Two things to know before relying on it:
+Three things to know before relying on it:
 
+- **Two speakers is the use case.** Up to five can be selected; more than two is
+  experimental.
 - **Synchronisation is tunable, not perfect.** Classic A2DP gives two speakers no
   shared clock; the per-speaker offset compensates, and it is remembered per
   speaker.
